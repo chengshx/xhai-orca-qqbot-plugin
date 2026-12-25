@@ -29,6 +29,7 @@ const ADVANCED_DEFAULTS = {
 const TAB_IDS = ["overview", "config", "personalize", "queue", "logs"];
 const TAB_STORAGE_KEY = "xhai-qqbot-active-tab";
 const QUEUE_POLL_MS = 2000;
+const TOAST_DURATION_MS = 1000;
 
 const CATEGORY_META = {
   running: { title: "执行中", badge: "success", dot: "running" },
@@ -100,14 +101,20 @@ function fmtDuration(ms) {
   return `${h} 小时 ${m % 60} 分`;
 }
 
-function showToast(message, kind = "info", ms = 5000) {
+function showToast(message, kind = "info") {
   const node = $("toast");
-  node.textContent = message;
-  node.className = `toast ${kind}`;
+  if (!node) return;
+  const tone = kind === "ok" || kind === "error" ? kind : "info";
+  node.textContent = String(message || "");
+  // 统一 Toast 样式与时长：先重置隐藏态再显示，确保每次弹出动画都会重播
+  node.className = "toast hidden";
+  void node.offsetWidth;
+  node.className = `toast ${tone}`;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     node.className = "toast hidden";
-  }, ms);
+    toastTimer = null;
+  }, TOAST_DURATION_MS);
 }
 
 async function req(name, input) {
@@ -214,7 +221,7 @@ function statusDetail(label, value, title) {
 function applyStatus(res, { quiet = false } = {}) {
   if (!res) return;
   if (res.ok === false) {
-    if (!quiet) showToast(res.error || "操作失败", "error", 7000);
+    if (!quiet) showToast(res.error || "操作失败", "error");
     return;
   }
   currentStatus = res;
@@ -398,7 +405,7 @@ function copyTextFallback(text) {
 async function loadBots({ quiet = false } = {}) {
   const res = await req("xhai.bots.list", {});
   if (!res || res.ok === false) {
-    if (!quiet) showToast(res?.error || "读取机器人列表失败", "error", 7000);
+    if (!quiet) showToast(res?.error || "读取机器人列表失败", "error");
     if (!knownBots.length) syncBotOptions(val("botName"));
     return res;
   }
@@ -406,7 +413,7 @@ async function loadBots({ quiet = false } = {}) {
   let selected = val("botName") || (currentStatus?.config?.botName || "");
   if (!selected && knownBots.length === 1) selected = knownBots[0].name;
   syncBotOptions(selected);
-  if (!quiet) showToast(`读取到 ${knownBots.length} 个 Orca 机器人`, "ok", 3000);
+  if (!quiet) showToast(`读取到 ${knownBots.length} 个 Orca 机器人`, "ok");
   return res;
 }
 
@@ -552,7 +559,7 @@ async function refreshTasks({ quiet = false } = {}) {
   try {
     const res = await req("xhai.tasks.list", {});
     if (!res || res.ok === false) {
-      if (!quiet) showToast(res?.error || "读取任务队列失败", "error", 7000);
+      if (!quiet) showToast(res?.error || "读取任务队列失败", "error");
       return res;
     }
     renderTasks(res);
@@ -612,7 +619,7 @@ async function refreshBlocked({ quiet = false } = {}) {
   try {
     const res = await req("xhai.blocked.list", {});
     if (!res || res.ok === false) {
-      if (!quiet) showToast(res?.error || "读取拦截记录失败", "error", 7000);
+      if (!quiet) showToast(res?.error || "读取拦截记录失败", "error");
       return res;
     }
     renderBlocked(res);
@@ -625,14 +632,14 @@ async function refreshBlocked({ quiet = false } = {}) {
 async function addToWhitelist(chatKey) {
   const res = await req("xhai.whitelist.add", { chatKey });
   if (!res.ok) {
-    showToast(res.error || "加入白名单失败", "error", 8000);
+    showToast(res.error || "加入白名单失败", "error");
     await refreshBlocked({ quiet: true });
     return;
   }
   if (res.config) fillForm(res.config);
   applyStatus(res, { quiet: true });
   await refreshBlocked({ quiet: true });
-  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "已加入白名单", res.warning ? "info" : "ok", 6500);
+  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "已加入白名单", res.warning ? "info" : "ok");
 }
 
 function fieldLabel(text, control) {
@@ -882,7 +889,7 @@ async function savePersonalize() {
     phrases: collectPhrases(),
   });
   if (!res || res.ok === false) {
-    showToast(res?.error || "保存个性化设置失败", "error", 8000);
+    showToast(res?.error || "保存个性化设置失败", "error");
     return;
   }
   if (res.personalize) renderPersonalizeEditor(res.personalize);
@@ -893,7 +900,7 @@ async function savePersonalize() {
     hint.className = res.warning ? "hint warn" : "hint ok";
     hint.textContent = res.warning ? `${res.message}；${res.warning}` : res.message || "个性化设置已保存";
   }
-  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "个性化设置已保存", res.warning ? "info" : "ok", 6500);
+  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "个性化设置已保存", res.warning ? "info" : "ok");
 }
 
 function setActiveTab(tab, { persist = true } = {}) {
@@ -965,10 +972,10 @@ async function saveConfig({ silent = false } = {}) {
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
     if (!silent) {
-      showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "配置已保存", res.warning ? "info" : "ok", 7000);
+      showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "配置已保存", res.warning ? "info" : "ok");
     }
   } else if (!silent) {
-    showToast(res.error || "保存失败", "error", 8000);
+    showToast(res.error || "保存失败", "error");
   }
   return res;
 }
@@ -1000,15 +1007,15 @@ async function init() {
     await refreshStatus();
     await refreshLogs();
     if (activeTab === "queue") await refreshTasks({ quiet: true });
-    showToast("已刷新", "info", 2000);
+    showToast("已刷新", "info");
   });
   wire("refreshTasksBtn", async () => {
     const res = await refreshTasks();
-    if (res && res.ok !== false) showToast("任务队列已刷新", "info", 1500);
+    if (res && res.ok !== false) showToast("任务队列已刷新", "info");
   });
   wire("refreshBlockedBtn", async () => {
     const res = await refreshBlocked();
-    if (res && res.ok !== false) showToast("拦截列表已刷新", "info", 1500);
+    if (res && res.ok !== false) showToast("拦截列表已刷新", "info");
   });
   wire("goConfigWhitelistBtn", async () => {
     setActiveTab("config");
@@ -1051,7 +1058,7 @@ async function init() {
         6500,
       );
     } else {
-      showToast(res.error || "恢复默认值失败", "error", 8000);
+      showToast(res.error || "恢复默认值失败", "error");
     }
   });
   wire("addCommandBtn", async () => {
@@ -1068,13 +1075,13 @@ async function init() {
     const defaults =
       personalizeMeta.defaults && Array.isArray(personalizeMeta.defaults.commands) ? personalizeMeta.defaults.commands : [];
     renderCommandEditor(JSON.parse(JSON.stringify(defaults)));
-    showToast("已填入默认固定指令，点右上角「保存」生效", "info", 4000);
+    showToast("已填入默认固定指令，点右上角「保存」生效", "info");
   });
   wire("resetPhrasesBtn", async () => {
     const defaults =
       personalizeMeta.defaults && personalizeMeta.defaults.phrases ? personalizeMeta.defaults.phrases : {};
     renderPhraseEditor(JSON.parse(JSON.stringify(defaults)));
-    showToast("已填入默认提示语，点右上角「保存」生效", "info", 4000);
+    showToast("已填入默认提示语，点右上角「保存」生效", "info");
   });
   wire("savePersonalizeBtn", savePersonalize);
 
@@ -1089,7 +1096,7 @@ async function init() {
     }
     const saved = await saveConfig({ silent: true });
     if (!saved.ok) {
-      showToast(saved.error || "保存配置失败", "error", 8000);
+      showToast(saved.error || "保存配置失败", "error");
       return;
     }
     const res = await req("xhai.automation.create", { botName: val("botName").trim() });
@@ -1100,17 +1107,17 @@ async function init() {
       hint.classList.remove("hidden");
       hint.className = "hint ok";
       hint.textContent = res.message;
-      showToast(res.created ? "已创建 QQ 消息自动化" : "已更新 QQ 消息自动化", "ok", 5000);
+      showToast(res.created ? "已创建 QQ 消息自动化" : "已更新 QQ 消息自动化", "ok");
       await refreshLogs();
     } else {
-      showToast(res.error || "创建/更新自动化失败", "error", 9000);
+      showToast(res.error || "创建/更新自动化失败", "error");
     }
   });
 
   wire("testWebhookBtn", async () => {
     const saved = await saveConfig({ silent: true });
     if (!saved.ok) {
-      showToast(saved.error || "保存配置失败", "error", 8000);
+      showToast(saved.error || "保存配置失败", "error");
       return;
     }
     const res = await req("xhai.webhook.test", {});
@@ -1119,23 +1126,23 @@ async function init() {
     if (res.ok) {
       hint.className = "hint ok";
       hint.textContent = res.message;
-      showToast(res.message, "ok", 5000);
+      showToast(res.message, "ok");
     } else {
       hint.className = "hint error";
       hint.textContent = res.error || "Webhook 测试失败";
-      showToast(res.error || "Webhook 测试失败", "error", 8000);
+      showToast(res.error || "Webhook 测试失败", "error");
     }
   });
 
   wire("refreshLogsBtn", async () => {
     await refreshLogs();
     await refreshBlocked({ quiet: true });
-    showToast("日志与拦截列表已刷新", "info", 1500);
+    showToast("日志与拦截列表已刷新", "info");
   });
   wire("copyLogsBtn", async () => {
     const text = currentLogsText || ($("logBox")?.textContent || "");
     if (!text.trim()) {
-      showToast("暂无日志可复制", "info", 2000);
+      showToast("暂无日志可复制", "info");
       return;
     }
     let copied = false;
@@ -1148,8 +1155,8 @@ async function init() {
       copied = false;
     }
     if (!copied) copied = copyTextFallback(text);
-    if (copied) showToast("日志已复制", "ok", 2000);
-    else showToast("复制失败，请手动选择日志文本复制", "error", 6000);
+    if (copied) showToast("日志已复制", "ok");
+    else showToast("复制失败，请手动选择日志文本复制", "error");
   });
   document.querySelectorAll(".reveal-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
