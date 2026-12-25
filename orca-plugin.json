@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "xhai-qqbot",
+  "name": "Xhai QQBot",
+  "version": "0.1.0",
+  "description": "在 Orca 里配置并运行 QQ 官方机器人连接器：QQ 私聊 / 群 @ / 关键词唤醒 / 续聊 / 任务队列 / 主动发送，附带客户端配置面板与连接状态。",
+  "author": {
+    "name": "程少 (xhai)"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "xhai-qqbot",
+        "title": "Xhai QQBot",
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "QQBot 未配置",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Xhai QQBot 连接器"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}

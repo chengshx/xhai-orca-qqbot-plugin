@@ -1,0 +1,1782 @@
+#!/usr/bin/env node
+// QQ 官方机器人 <-> Orca 桥接服务（Node 22+，零依赖）
+// 运行：node bridge.mjs [--config <config.json>] [--check]
+// 流程：WebSocket 收 QQ 事件 -> 规范化 -> POST Orca webhook 唤醒机器人
+//       本机 127.0.0.1 回复接口 -> 调 QQ 发消息 API 回私聊/群
+import fs from "node:fs";
+import path from "node:path";
+import http from "node:http";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+// ---------- 参数与配置 ----------
+function parseCliArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith("--")) continue;
+    const eq = a.indexOf("=");
+    if (eq > 0) out[a.slice(2, eq)] = a.slice(eq + 1);
+    else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) out[a.slice(2)] = argv[++i];
+    else out[a.slice(2)] = "true";
+  }
+  return out;
+}
+const cli = parseCliArgs(process.argv.slice(2));
+const configPath = cli.config ? path.resolve(cli.config) : path.join(SCRIPT_DIR, "config.json");
+const checkOnly = cli.check === "true";
+
+function failConfig(message) {
+  console.error(message);
+  process.exit(1);
+}
+if (!fs.existsSync(configPath)) failConfig(`找不到配置文件：${configPath}`);
+let rawConfig;
+try {
+  rawConfig = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
+} catch (e) {
+  failConfig(`config.json 不是合法 JSON：${e.message}`);
+}
+const configDir = path.dirname(configPath);
+const cfg = {
+  appId: "",
+  clientSecret: "",
+  sandbox: false,
+  wsUrl: "",
+  apiBase: "",
+  orcaWebhookUrl: "",
+  orcaAutomationId: "",
+  orcaCliPath: "D:\\Orca\\resources\\bin\\orca.exe",
+  replyPort: 17890,
+  replyToken: "",
+  replyWindowMinutes: 59,
+  maxContextMessages: 10,
+  maxReplyChars: 1500,
+  maxRepliesPerMessage: 5,
+  taskTimeoutMinutes: 15,
+  maxQueueLength: 20,
+  logFile: "logs/bridge.log",
+  stateFile: "state.json",
+  debug: false,
+  ...rawConfig,
+};
+if (!cfg.apiBase) {
+  cfg.apiBase = cfg.sandbox ? "https://sandbox.api.sgroup.qq.com" : "https://api.sgroup.qq.com";
+}
+const logPath = path.resolve(configDir, cfg.logFile);
+const statePath = path.resolve(configDir, cfg.stateFile);
+const replyWindowMs = Math.max(1, Number(cfg.replyWindowMinutes) || 59) * 60 * 1000;
+
+{
+  const missing = [];
+  if (!cfg.appId) missing.push("appId");
+  if (!cfg.clientSecret) missing.push("clientSecret");
+  if (!cfg.orcaWebhookUrl) missing.push("orcaWebhookUrl");
+  if (!cfg.replyToken) missing.push("replyToken");
+  if (missing.length) failConfig(`config.json 缺少必填项：${missing.join("、")}（${configPath}）`);
+  if (checkOnly) {
+    console.log(`config.json 填写完整：appId=${cfg.appId}, apiBase=${cfg.apiBase}, replyPort=${cfg.replyPort}`);
+    process.exit(0);
+  }
+}
+
+// ---------- 日志 ----------
+function log(level, message) {
+  if (level === "debug" && !cfg.debug) return;
+  const line = `[${new Date().toISOString()}] [${level}] ${message}`;
+  if (level === "error") console.error(line);
+  else console.log(line);
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    try {
+      if (fs.existsSync(logPath) && fs.statSync(logPath).size > 5 * 1024 * 1024) {
+        fs.renameSync(logPath, `${logPath}.old`);
+      }
+    } catch {
+      /* 轮转失败不阻塞写入 */
+    }
+    fs.appendFileSync(logPath, line + "\n");
+  } catch {
+    /* 日志写入失败不影响主流程 */
+  }
+}
+
+// ---------- 状态（每会话上下文、待回复消息映射、已处理消息去重） ----------
+const SEEN_TTL_MS = 10 * 60 * 1000;
+const SEEN_MAX = 500;
+const GROUP_WINDOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CANCELLED_TTL_MS = 70 * 60 * 1000;
+const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {} };
+function pruneState(now = Date.now()) {
+  for (const [id, p] of Object.entries(state.pending)) {
+    if (!p || now > (p.expires_at || 0)) delete state.pending[id];
+  }
+  for (const [id, at] of Object.entries(state.seen)) {
+    if (!at || now - at > SEEN_TTL_MS) delete state.seen[id];
+  }
+  const seenIds = Object.keys(state.seen);
+  if (seenIds.length > SEEN_MAX) {
+    seenIds
+      .sort((a, b) => state.seen[a] - state.seen[b])
+      .slice(0, seenIds.length - SEEN_MAX)
+      .forEach((id) => delete state.seen[id]);
+  }
+  for (const [groupOpenid, at] of Object.entries(state.groupWindows)) {
+    if (!at || now - at > GROUP_WINDOW_TTL_MS) delete state.groupWindows[groupOpenid];
+  }
+  for (const [id, at] of Object.entries(state.cancelled || {})) {
+    if (!at || now - at > CANCELLED_TTL_MS) delete state.cancelled[id];
+  }
+  for (const [key, list] of Object.entries(state.queues || {})) {
+    if (!Array.isArray(list) || list.length === 0) delete state.queues[key];
+  }
+  for (const [key, list] of Object.entries(state.contexts)) {
+    if (!Array.isArray(list)) {
+      delete state.contexts[key];
+      continue;
+    }
+    if (list.length > 40) state.contexts[key] = list.slice(-40);
+  }
+}
+function loadState() {
+  try {
+    if (!fs.existsSync(statePath)) return;
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (saved && typeof saved === "object") {
+      if (saved.contexts && typeof saved.contexts === "object") state.contexts = saved.contexts;
+      if (saved.pending && typeof saved.pending === "object") state.pending = saved.pending;
+      if (saved.seen && typeof saved.seen === "object") state.seen = saved.seen;
+      if (saved.groupWindows && typeof saved.groupWindows === "object") state.groupWindows = saved.groupWindows;
+      if (saved.queues && typeof saved.queues === "object") state.queues = saved.queues;
+      if (saved.activeTasks && typeof saved.activeTasks === "object") state.activeTasks = saved.activeTasks;
+      if (saved.cancelled && typeof saved.cancelled === "object") state.cancelled = saved.cancelled;
+    }
+  } catch (e) {
+    log("warn", `读取 state.json 失败，忽略：${e.message}`);
+  }
+  pruneState();
+}
+function saveState() {
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    const tmp = `${statePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, statePath);
+  } catch (e) {
+    log("warn", `写入 state.json 失败：${e.message}`);
+  }
+}
+function appendContext(chatKey, entry) {
+  const list = state.contexts[chatKey] || [];
+  list.push(entry);
+  state.contexts[chatKey] = list.slice(-40);
+}
+function removeContextEntry(chatKey, msgId) {
+  const list = state.contexts[chatKey];
+  if (!Array.isArray(list)) return;
+  state.contexts[chatKey] = list.filter((m) => !(m && m.msgId && m.msgId === msgId));
+}
+
+// ---------- 小工具 ----------
+function truncate(text, max) {
+  const s = String(text ?? "");
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+function httpError(statusCode, message) {
+  const e = new Error(message);
+  e.statusCode = statusCode;
+  return e;
+}
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(httpError(413, "请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve(text ? JSON.parse(text) : {});
+      } catch (e) {
+        reject(httpError(400, `请求体不是合法 JSON：${e.message}`));
+      }
+    });
+    req.on("error", (e) => reject(e));
+  });
+}
+
+// ---------- AccessToken ----------
+const tokenState = { token: "", expiresAt: 0, pending: null };
+async function fetchAccessToken() {
+  const res = await fetch("https://bots.qq.com/app/getAppAccessToken", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ appId: cfg.appId, clientSecret: cfg.clientSecret }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    /* ignore */
+  }
+  if (!res.ok || !data?.access_token) {
+    throw new Error(`获取 access_token 失败 (HTTP ${res.status})：${text.slice(0, 200)}`);
+  }
+  const ttl = Number(data.expires_in || 7200);
+  tokenState.token = String(data.access_token);
+  tokenState.expiresAt = Date.now() + ttl * 1000;
+  log("info", `access_token 已刷新（有效期 ${ttl}s）`);
+  return tokenState.token;
+}
+async function getAccessToken({ force = false } = {}) {
+  if (!force && tokenState.token && Date.now() < tokenState.expiresAt - 60000) return tokenState.token;
+  if (!tokenState.pending) {
+    tokenState.pending = fetchAccessToken().finally(() => {
+      tokenState.pending = null;
+    });
+  }
+  return tokenState.pending;
+}
+
+// ---------- QQ API ----------
+async function qqApi(method, apiPath, body) {
+  let token = await getAccessToken();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(`${cfg.apiBase}${apiPath}`, {
+      method,
+      headers: {
+        Authorization: `QQBot ${token}`,
+        "X-Union-Appid": cfg.appId,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    if (res.status === 401 && attempt === 0) {
+      token = await getAccessToken({ force: true });
+      continue;
+    }
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      /* ignore */
+    }
+    if (!res.ok) {
+      throw new Error(`QQ API ${method} ${apiPath} HTTP ${res.status}：${text.slice(0, 300)}`);
+    }
+    return data;
+  }
+  throw new Error("QQ API 鉴权重试失败");
+}
+async function resolveGatewayUrl() {
+  if (cfg.wsUrl) return cfg.wsUrl;
+  try {
+    const data = await qqApi("GET", "/gateway/bot");
+    if (data?.url) return data.url;
+  } catch (e) {
+    log("warn", `获取 /gateway/bot 失败，使用默认网关：${e.message}`);
+  }
+  return cfg.sandbox ? "wss://sandbox.api.sgroup.qq.com/websocket" : "wss://api.sgroup.qq.com/websocket";
+}
+
+// ---------- 卡片配置（Orca「QQ 消息」自动化 prompt 里的 [qqbot-config] 块） ----------
+const DEFAULT_WAKE_KEYWORDS = ["小助理", "程少的小助理"];
+const DEFAULT_WAKE_WINDOW_MINUTES = 10;
+const DEFAULT_RUNTIME_CFG = {
+  wakeKeywords: [...DEFAULT_WAKE_KEYWORDS],
+  wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES,
+  allowedChatKeys: null,
+};
+let runtimeCfg = { wakeKeywords: [...DEFAULT_WAKE_KEYWORDS], wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES, allowedChatKeys: null };
+let runtimeCfgSignature = "";
+let runtimeCfgLoading = false;
+let runtimeCfgWarnedAt = 0;
+
+function parsePromptConfig(prompt) {
+  const block = /\[qqbot-config\]([\s\S]*?)\[\/qqbot-config\]/.exec(String(prompt || ""));
+  if (!block) return null;
+  const out = {};
+  for (const line of block[1].split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+  }
+  return out;
+}
+function runtimeCfgFromPrompt(prompt) {
+  const map = parsePromptConfig(prompt);
+  if (!map) return null;
+  const wakeKeywords =
+    map.wakeKeywords !== undefined
+      ? map.wakeKeywords
+          .split(/[,，、]/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [...DEFAULT_WAKE_KEYWORDS];
+  let wakeWindowMinutes = DEFAULT_WAKE_WINDOW_MINUTES;
+  if (map.wakeWindowMinutes !== undefined) {
+    const n = Number(map.wakeWindowMinutes);
+    if (Number.isFinite(n) && n >= 0 && n <= 1440) wakeWindowMinutes = n;
+  }
+  return { wakeKeywords, wakeWindowMinutes };
+}
+function parseAllowedChatKeys(automation) {
+  const on = Array.isArray(automation?.on) ? automation.on : [];
+  const keys = new Set();
+  for (const rule of on) {
+    if (!rule || rule.source !== "webhook") continue;
+    const wheres = Array.isArray(rule.where) ? rule.where : [];
+    for (const w of wheres) {
+      if (w && w.path === "body.chat_key" && w.op === "in" && Array.isArray(w.values)) {
+        for (const v of w.values) if (typeof v === "string" && v) keys.add(v);
+      }
+    }
+  }
+  return keys.size ? [...keys] : null;
+}
+function isChatAllowed(chatKey) {
+  const list = runtimeCfg.allowedChatKeys;
+  if (!list) return true;
+  return list.includes(chatKey);
+}
+function applyRuntimeCfg(next) {
+  const sig = JSON.stringify(next);
+  if (sig === runtimeCfgSignature) return;
+  runtimeCfg = next;
+  runtimeCfgSignature = sig;
+  log(
+    "info",
+    `已加载「QQ 消息」卡片配置：唤醒词=${next.wakeKeywords.length ? next.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${next.wakeWindowMinutes} 分钟；白名单会话=${next.allowedChatKeys ? `${next.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}`,
+  );
+}
+function refreshRuntimeConfig() {
+  if (!cfg.orcaAutomationId || runtimeCfgLoading) return Promise.resolve();
+  runtimeCfgLoading = true;
+  return new Promise((resolve) => {
+    const exe = cfg.orcaCliPath || "orca";
+    execFile(
+      exe,
+      ["automations", "show", cfg.orcaAutomationId, "--json"],
+      { timeout: 15000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8", windowsHide: true },
+      (err, stdout, stderr) => {
+        runtimeCfgLoading = false;
+        try {
+          if (err) throw new Error(`${err.message}${stderr ? `：${String(stderr).slice(0, 200)}` : ""}`);
+          let data;
+          try {
+            data = JSON.parse(stdout);
+          } catch {
+            throw new Error("orca automations show 输出不是 JSON");
+          }
+          if (!data?.ok) throw new Error(data?.error?.message || "orca automations show 失败");
+          const automation = data?.result?.automation || {};
+          const prompt = automation.prompt || "";
+          const promptCfg = runtimeCfgFromPrompt(prompt);
+          const allowedChatKeys = parseAllowedChatKeys(automation);
+          if (!promptCfg) {
+            if (Date.now() - runtimeCfgWarnedAt > 5 * 60 * 1000) {
+              runtimeCfgWarnedAt = Date.now();
+              log("warn", "「QQ 消息」自动化 prompt 中没有 [qqbot-config] 块，沿用当前唤醒配置");
+            }
+            applyRuntimeCfg({ ...runtimeCfg, allowedChatKeys });
+          } else {
+            runtimeCfgWarnedAt = 0;
+            applyRuntimeCfg({ ...promptCfg, allowedChatKeys });
+          }
+        } catch (e) {
+          if (Date.now() - runtimeCfgWarnedAt > 5 * 60 * 1000) {
+            runtimeCfgWarnedAt = Date.now();
+            log("warn", `读取「QQ 消息」卡片配置失败（沿用当前配置）：${e.message}`);
+          }
+        }
+        resolve();
+      },
+    );
+  });
+}
+
+// ---------- 入站：QQ 事件 -> Orca webhook ----------
+function buildContextText(chatKey, opts = {}) {
+  const { maxUserTs = Infinity, excludeMsgId = "" } = opts;
+  let list = state.contexts[chatKey] || [];
+  list = list.filter((m) => {
+    if (!m) return false;
+    if (m.role === "user") {
+      if (excludeMsgId && m.msgId === excludeMsgId) return false;
+      if (Number.isFinite(m.ts) && m.ts > maxUserTs) return false;
+    }
+    return true;
+  });
+  const limit = Math.max(0, Number(cfg.maxContextMessages) || 0);
+  if (!limit) return "";
+  const text = list
+    .slice(-limit)
+    .map((m) => {
+      if (m.role === "user") return `${m.name ? `用户(${m.name})` : "用户"}: ${truncate(m.text, 500)}`;
+      return `助理: ${truncate(m.text, 500)}`;
+    })
+    .join("\n");
+  return text.length > 3500 ? text.slice(-3500) : text;
+}
+function formatIncomingContent(d) {
+  let content = String(d?.content ?? "");
+  const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
+  for (const m of mentions) {
+    if (!m) continue;
+    if (m.scope === "all") {
+      content = content.split("<@all>").join("@全体成员");
+      continue;
+    }
+    const id = m.member_openid || m.id;
+    if (id) content = content.split(`<@${id}>`).join(`@${m.member_nickname || m.username || "成员"}`);
+  }
+  return content.replace(/<@!?[^>]*>/g, "").trim();
+}
+function matchWakeKeyword(text) {
+  const lower = String(text || "").toLowerCase();
+  if (!lower) return false;
+  return (runtimeCfg.wakeKeywords || []).some((k) => k && lower.includes(String(k).toLowerCase()));
+}
+const FOLLOWUP_ACK_RE = /^(哈+|嘿+|嘻+|呵+|嗯+|哦+|噢+|好的?|收到|明白|了解|行|可以|谢谢|感谢|辛苦了|ok+|okay|👍|🙏|\[?(?:表情|图片|动画表情)\]?)$/i;
+function shouldSkipFollowup(text) {
+  const clean = String(text || "")
+    .trim()
+    .replace(/[。！？!?.,，~～…\s]+$/g, "");
+  return !clean || FOLLOWUP_ACK_RE.test(clean);
+}
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function stripWakeKeywords(text) {
+  let s = String(text || "");
+  for (const k of runtimeCfg.wakeKeywords || []) {
+    if (!k) continue;
+    s = s.replace(new RegExp(escapeRegExp(k), "gi"), " ");
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+// ---------- 消息分类：任务型（进队列+ack） vs 闲聊/简单问答（即时通道） ----------
+const CHAT_ONLY_RE = /^(你好|您好|哈喽|嗨|hi|hello|在吗|在不在|在么|在嘛|早|早上好|上午好|中午好|下午好|晚上好|晚安|谢谢|多谢|感谢|辛苦|辛苦了|哈哈+|嘿嘿+|嘻嘻+|嗯+|哦+|噢+|好的?|好滴|收到|明白|了解|ok|okay|行|可以|没问题|你是谁|你叫什么(名字)?|你(会|能)(帮我)?(做|干)?(点)?(什么|啥)|你好吗|最近怎么样|在干嘛|测试|test)$/i;
+const TASK_WORDS = [
+  "帮我",
+  "帮忙",
+  "请问",
+  "请帮",
+  "查一下",
+  "查查",
+  "查下",
+  "搜索",
+  "搜一下",
+  "写一",
+  "写个",
+  "写段",
+  "写份",
+  "改写",
+  "修改",
+  "翻译",
+  "总结",
+  "归纳",
+  "解释",
+  "分析",
+  "对比",
+  "推荐",
+  "生成",
+  "列出",
+  "计算",
+  "检查",
+  "排查",
+  "整理",
+  "规划",
+  "优化",
+  "调试",
+  "设计",
+  "润色",
+  "提取",
+  "举例",
+  "告诉我",
+  "教我",
+  "介绍一下",
+  "说明一下",
+  "怎么做",
+  "怎么办",
+  "是什么",
+  "为什么",
+  "如何",
+  "能不能",
+  "可不可以",
+  "可以帮",
+  "看一下",
+  "看看",
+  "找一下",
+  "找找",
+  "做个",
+  "画个",
+  "画一",
+  "安排一下",
+  "提醒我",
+];
+function classifyMessage(text) {
+  const clean = stripWakeKeywords(text)
+    .replace(/^(@\S+\s*)+/, "")
+    .trim();
+  const bare = clean.replace(/[\s,，。.!！?？~～、]+$/g, "").trim();
+  if (!bare) return { lane: "chat", reason: "empty" };
+  if (CHAT_ONLY_RE.test(bare)) return { lane: "chat", reason: "chat phrase" };
+  const lower = clean.toLowerCase();
+  const hit = TASK_WORDS.find((w) => lower.includes(w.toLowerCase()));
+  if (hit) return { lane: "task", reason: `task word:${hit}` };
+  if (clean.length > 15) return { lane: "task", reason: "long message" };
+  return { lane: "chat", reason: "short non-task" };
+}
+function normalizeCommandText(text) {
+  return stripWakeKeywords(text)
+    .replace(/^(@\S+\s*)+/, "")
+    .replace(/^[\s,，、:：]+/, "")
+    .replace(/[\s,，。.!！?？~～]+$/g, "")
+    .trim();
+}
+function detectQueueCommand(text) {
+  const cmd = normalizeCommandText(text);
+  if (!cmd) return null;
+  if (/^(查看队列|队列状态|队列)$/.test(cmd)) return { type: "view" };
+  const m = /^取消排队(?:\s*第?\s*(\d+)\s*条?)?$/.exec(cmd);
+  if (m) return { type: "cancel", index: m[1] ? Number(m[1]) : null };
+  return null;
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+// 把规范化后的 QQBot 事件转发到 Orca webhook（网络错误/5xx 最多重试 2 次，4xx 不重试）
+// 返回 status：Orca 过滤条件未匹配时为 "ignored"
+async function forwardToOrca(payload) {
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(cfg.orcaWebhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-QQBot-Connector": "1" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      const text = await res.text().catch(() => "");
+      if (res.ok) {
+        let data = null;
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch {
+          /* 非 JSON 响应按已接受处理 */
+        }
+        return { ok: true, status: data?.status || "ok", callId: data?.callId || "", data };
+      }
+      lastError = `HTTP ${res.status}：${text.slice(0, 200)}`;
+      if (res.status < 500 && res.status !== 429) return { ok: false, error: lastError };
+    } catch (e) {
+      lastError = e.message;
+    }
+    if (attempt < 3) {
+      log("warn", `转发 Orca webhook 第 ${attempt} 次失败（${lastError}），稍后重试`);
+      await sleep(attempt * 1000);
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
+async function handleMessage(chatType, d, opts = {}) {
+  const msgId = d?.id ? String(d.id) : "";
+  let userOpenid = "";
+  let groupOpenid = "";
+  let target = "";
+  let chatKey = "";
+  if (chatType === "c2c") {
+    userOpenid = String(d?.author?.user_openid || "");
+    target = userOpenid;
+    chatKey = `c2c:${userOpenid}`;
+  } else {
+    groupOpenid = String(d?.group_openid || "");
+    userOpenid = String(d?.author?.member_openid || "");
+    target = groupOpenid;
+    chatKey = `group:${groupOpenid}`;
+  }
+  if (!msgId || !target) {
+    log("warn", `事件缺少 msg_id 或 openid，忽略（${chatType}）`);
+    return;
+  }
+  if (!isChatAllowed(chatKey)) {
+    log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
+    return;
+  }
+  if (state.seen[msgId]) {
+    log("info", `忽略重复的 QQ ${chatType} 事件：msg_id=${msgId}`);
+    return;
+  }
+
+  const userName = String(opts.userName ?? d?.author?.member_nickname ?? d?.author?.username ?? "");
+  const wakeReason = opts.wakeReason || (chatType === "c2c" ? "direct" : "mention");
+  const eventType =
+    opts.eventType || (chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE");
+
+  let content = opts.content !== undefined ? String(opts.content) : formatIncomingContent(d);
+  const attachments = Array.isArray(d?.attachments) ? d.attachments : [];
+  if (attachments.length) {
+    const names = attachments.map((a) => a?.filename || a?.content_type || "未命名附件").join("、");
+    content = `${content}${content ? "\n" : ""}[附件: ${names}]`.trim();
+  }
+  if (!content) content = "(空消息)";
+
+  const queueCmd = detectQueueCommand(content);
+  if (queueCmd) {
+    state.seen[msgId] = Date.now();
+    pruneState();
+    saveState();
+    await handleQueueCommand(queueCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
+    return;
+  }
+
+  const norm = {
+    msgId,
+    chatType,
+    target,
+    chatKey,
+    userOpenid,
+    groupOpenid,
+    userName,
+    wakeReason,
+    eventType,
+    content,
+    timestamp: d?.timestamp ? String(d.timestamp) : new Date().toISOString(),
+  };
+  const classification = classifyMessage(content);
+  if (classification.lane === "task") {
+    await enqueueTask(norm, classification);
+  } else {
+    await dispatchImmediate(norm, classification);
+  }
+}
+
+function buildPayload(norm, lane, contextText) {
+  return {
+    connector: "qqbot",
+    source: "qq",
+    event_type: norm.eventType,
+    chat_type: norm.chatType,
+    chat_key: norm.chatKey,
+    user_openid: norm.userOpenid,
+    group_openid: norm.groupOpenid,
+    user_name: norm.userName,
+    wake_reason: norm.wakeReason,
+    lane,
+    msg_id: norm.msgId,
+    content: norm.content,
+    timestamp: norm.timestamp,
+    context: contextText,
+  };
+}
+
+async function dispatchImmediate(norm, classification) {
+  const now = Date.now();
+  const contextText = buildContextText(norm.chatKey);
+  state.pending[norm.msgId] = {
+    chat_type: norm.chatType,
+    target: norm.target,
+    chat_key: norm.chatKey,
+    next_seq: 1,
+    user_openid: norm.userOpenid || "",
+    user_name: norm.userName || "",
+    created_at: now,
+    expires_at: now + replyWindowMs,
+  };
+  const ctxList = state.contexts[norm.chatKey] || [];
+  const ctxBefore = state.contexts[norm.chatKey] ? ctxList.slice() : null;
+  ctxList.push({
+    role: "user",
+    text: truncate(norm.content, 1000),
+    name: norm.userName || undefined,
+    msgId: norm.msgId,
+    ts: now,
+  });
+  state.contexts[norm.chatKey] = ctxList.slice(-40);
+  pruneState(now);
+  saveState();
+
+  log(
+    "info",
+    `收到 QQ ${norm.chatType} 消息（唤醒=${norm.wakeReason}，通道=chat，${classification.reason}）：msg_id=${norm.msgId} ${norm.chatType === "c2c" ? `user_openid=${norm.userOpenid}` : `group_openid=${norm.groupOpenid} member_openid=${norm.userOpenid}`}`,
+  );
+
+  const payload = buildPayload(norm, "chat", contextText);
+  const result = await forwardToOrca(payload);
+  if (!result.ok) {
+    log("error", `转发 Orca webhook 失败：${result.error}（msg_id=${norm.msgId}）`);
+    return;
+  }
+  state.seen[norm.msgId] = Date.now();
+  if (result.status === "ignored") {
+    if (ctxBefore && ctxBefore.length) state.contexts[norm.chatKey] = ctxBefore;
+    else delete state.contexts[norm.chatKey];
+    delete state.pending[norm.msgId];
+    pruneState();
+    saveState();
+    log("info", `Orca 过滤器忽略（chat_key=${norm.chatKey} 不在「QQ 消息」卡片允许列表）：msg_id=${norm.msgId}`);
+    return;
+  }
+  if (norm.chatType === "group") state.groupWindows[norm.groupOpenid] = Date.now();
+  pruneState();
+  saveState();
+  log("info", `已转发到 Orca：msg_id=${norm.msgId} chat_key=${norm.chatKey} 通道=chat`);
+}
+
+const TERMINAL_CALL_STATES = new Set([
+  "completed",
+  "failed",
+  "missed",
+  "cancelled",
+  "refused",
+  "unverifiable",
+  "unavailable",
+]);
+const pollTimers = new Map();
+
+function qqMessageApiPath(chatType, target) {
+  return chatType === "c2c"
+    ? `/v2/users/${encodeURIComponent(target)}/messages`
+    : `/v2/groups/${encodeURIComponent(target)}/messages`;
+}
+async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
+  const mentionOpenid =
+    chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
+  if (chatType === "group" && mentionOpenid) {
+    try {
+      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+        msg_type: 2,
+        markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
+        msg_id: msgId,
+        msg_seq: seq,
+      });
+    } catch (e) {
+      log("warn", `Markdown @ 消息发送失败，改用纯文本：${e.message}`);
+      const prefix = opts.userName ? `@${opts.userName} ` : "";
+      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+        msg_type: 0,
+        content: prefix + content,
+        msg_id: msgId,
+        msg_seq: seq,
+      });
+    }
+  }
+  return qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content, msg_id: msgId, msg_seq: seq });
+}
+async function sendQQActive(chatType, target, content, opts = {}) {
+  const mentionOpenid = chatType === "group" && opts.mentionOpenid ? opts.mentionOpenid : "";
+  if (chatType === "group" && mentionOpenid) {
+    try {
+      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+        msg_type: 2,
+        markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
+      });
+    } catch (e) {
+      log("warn", `Markdown @ 主动消息发送失败，改用纯文本：${e.message}`);
+      const prefix = opts.userName ? `@${opts.userName} ` : "";
+      return await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
+    }
+  }
+  return qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content });
+}
+async function sendCommandReply(chatType, target, msgId, content, opts = {}) {
+  try {
+    await sendQQPassive(chatType, target, msgId, 1, content, opts);
+    log("info", `已回复队列指令：${content.slice(0, 50)}`);
+  } catch (e) {
+    log("error", `回复队列指令失败：${e.message}`);
+  }
+}
+function getOrcaHookId() {
+  const m = /\/hooks\/(wh_[A-Za-z0-9]+)\//.exec(cfg.orcaWebhookUrl || "");
+  return m ? m[1] : "";
+}
+function getWebhookCallStates() {
+  return new Promise((resolve, reject) => {
+    const hookId = getOrcaHookId();
+    if (!hookId) return reject(new Error("无法从 orcaWebhookUrl 解析 hook id"));
+    execFile(
+      cfg.orcaCliPath || "orca",
+      ["webhooks", "calls", "--hook", hookId, "--json"],
+      { timeout: 10000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8", windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) return reject(new Error(`${err.message}${stderr ? `：${String(stderr).slice(0, 120)}` : ""}`));
+        try {
+          const data = JSON.parse(stdout);
+          if (!data?.ok) throw new Error(data?.error?.message || "orca webhooks calls 失败");
+          const calls = data?.result?.calls || [];
+          const map = new Map();
+          for (const c of calls) if (c?.callId) map.set(c.callId, c.state || "");
+          resolve(map);
+        } catch (e) {
+          reject(e);
+        }
+      },
+    );
+  });
+}
+function previewText(text, max = 28) {
+  return truncate(String(text || "").replace(/\s+/g, " ").trim(), max);
+}
+function formatQueueStatus(chatKey) {
+  const active = state.activeTasks[chatKey];
+  const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+  if (!active && !waiting.length) return "现在队列是空的，随时可以派活～";
+  const lines = ["📋 当前任务队列"];
+  let pos = 1;
+  if (active?.task) {
+    lines.push(`进行中：${pos}. ${active.task.userName || "群友"}：${previewText(active.task.content)}`);
+    pos += 1;
+  }
+  const shown = waiting.slice(0, 10);
+  shown.forEach((task, i) => {
+    const ahead = (active ? 1 : 0) + i;
+    lines.push(`排队中：${pos + i}. ${task.userName || "群友"}：${previewText(task.content)}（前面还有 ${ahead} 条）`);
+  });
+  if (waiting.length > shown.length) lines.push(`…还有 ${waiting.length - shown.length} 条排在后面`);
+  if (waiting.length) lines.push("想取消自己的排队任务，发「取消排队」或「取消排队 序号」就行～");
+  return lines.join("\n");
+}
+async function handleQueueCommand(cmd, info) {
+  const { chatType, target, chatKey, msgId, userOpenid, userName } = info;
+  const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
+  if (cmd.type === "view") {
+    await sendCommandReply(chatType, target, msgId, formatQueueStatus(chatKey), mentionOpts);
+    return;
+  }
+  if (cmd.type === "cancel") {
+    const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+    const active = state.activeTasks[chatKey];
+    const offset = active ? 1 : 0;
+    let idx = -1;
+    if (cmd.index === null) {
+      for (let i = waiting.length - 1; i >= 0; i--) {
+        if (waiting[i].userOpenid === userOpenid) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) {
+        const activeMine = active?.task?.userOpenid === userOpenid;
+        await sendCommandReply(
+          chatType,
+          target,
+          msgId,
+          activeMine ? "这条已经在处理中了，撤不回来啦，等它跑完就好～" : "你现在没有在排队的任务哦～",
+          mentionOpts,
+        );
+        return;
+      }
+    } else {
+      const pos = cmd.index;
+      if (pos <= 0 || pos > offset + waiting.length) {
+        await sendCommandReply(chatType, target, msgId, `队列里没有第 ${pos} 条哦，发「查看队列」看看当前排到哪了～`, mentionOpts);
+        return;
+      }
+      if (active && pos === 1) {
+        await sendCommandReply(chatType, target, msgId, "这条已经在处理中了，撤不回来啦，等它跑完就好～", mentionOpts);
+        return;
+      }
+      idx = pos - offset - 1;
+      if (idx < 0 || idx >= waiting.length) {
+        await sendCommandReply(chatType, target, msgId, `队列里没有第 ${pos} 条哦，发「查看队列」看看当前排到哪了～`, mentionOpts);
+        return;
+      }
+      if (waiting[idx].userOpenid !== userOpenid) {
+        await sendCommandReply(chatType, target, msgId, "这条任务不是你发起的，只有发起人本人才能取消排队哦～", mentionOpts);
+        return;
+      }
+    }
+    const [removed] = waiting.splice(idx, 1);
+    if (waiting.length) state.queues[chatKey] = waiting;
+    else delete state.queues[chatKey];
+    removeContextEntry(chatKey, removed.msgId);
+    delete state.pending[removed.msgId];
+    pruneState();
+    saveState();
+    log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
+    await sendCommandReply(chatType, target, msgId, "好的，已经帮你取消这条排队啦～", mentionOpts);
+  }
+}
+
+async function enqueueTask(norm, classification) {
+  const now = Date.now();
+  const chatKey = norm.chatKey;
+  const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+  const active = state.activeTasks[chatKey];
+  const maxQueue = Math.max(1, Number(cfg.maxQueueLength) || 20);
+  if (waiting.length >= maxQueue) {
+    log("warn", `任务队列已满（${waiting.length}/${maxQueue}），拒绝：msg_id=${norm.msgId} chat_key=${chatKey}`);
+    state.seen[norm.msgId] = now;
+    saveState();
+    await sendCommandReply(norm.chatType, norm.target, norm.msgId, "我手头排队的任务有点多，等前面的处理完再叫我吧～", {
+      mentionOpenid: norm.userOpenid,
+      userName: norm.userName || "",
+    });
+    return;
+  }
+  const ahead = (active ? 1 : 0) + waiting.length;
+  const task = {
+    msgId: norm.msgId,
+    chatType: norm.chatType,
+    chatKey,
+    target: norm.target,
+    userOpenid: norm.userOpenid,
+    userName: norm.userName,
+    wakeReason: norm.wakeReason,
+    eventType: norm.eventType,
+    content: norm.content,
+    timestamp: norm.timestamp,
+    enqueuedAt: now,
+    ackSent: false,
+    replied: false,
+  };
+  state.pending[norm.msgId] = {
+    chat_type: norm.chatType,
+    target: norm.target,
+    chat_key: chatKey,
+    next_seq: 2, // 回执占用 msg_seq=1
+    user_openid: norm.userOpenid || "",
+    user_name: norm.userName || "",
+    created_at: now,
+    expires_at: now + replyWindowMs,
+  };
+  const ctxList = state.contexts[chatKey] || [];
+  ctxList.push({
+    role: "user",
+    text: truncate(norm.content, 1000),
+    name: norm.userName || undefined,
+    msgId: norm.msgId,
+    ts: now,
+  });
+  state.contexts[chatKey] = ctxList.slice(-40);
+  state.queues[chatKey] = [...waiting, task];
+  state.seen[norm.msgId] = now;
+  pruneState(now);
+  saveState();
+  log(
+    "info",
+    `收到 QQ ${norm.chatType} 消息（唤醒=${norm.wakeReason}，通道=task，${classification.reason}）：msg_id=${norm.msgId} ${norm.chatType === "c2c" ? `user_openid=${norm.userOpenid}` : `group_openid=${norm.groupOpenid} member_openid=${norm.userOpenid}`}`,
+  );
+  const ackText =
+    ahead > 0
+      ? `收到，前面还有 ${ahead} 条在处理，轮到我就马上回复你～`
+      : "收到，我这就去处理，弄好了回复你～";
+  try {
+    await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, ackText, {
+      mentionOpenid: norm.userOpenid,
+      userName: norm.userName || "",
+    });
+    task.ackSent = true;
+    log("info", `已发送任务回执：msg_id=${norm.msgId}（前面 ${ahead} 条）`);
+  } catch (e) {
+    log("error", `发送任务回执失败：msg_id=${norm.msgId}：${e.message}`);
+  }
+  saveState();
+  await dispatchNext(chatKey);
+}
+
+async function sendNoticeToChat(task, text) {
+  const now = Date.now();
+  const pending = state.pending[task.msgId];
+  const maxReplies =
+    task.chatType === "c2c"
+      ? Math.min(4, Math.max(1, Number(cfg.maxRepliesPerMessage) || 5))
+      : Math.max(1, Number(cfg.maxRepliesPerMessage) || 5);
+  const canPassive = pending && now <= pending.expires_at && (Number(pending.next_seq) || 1) <= maxReplies;
+  if (canPassive) {
+    try {
+      const seq = Number(pending.next_seq) || 1;
+      await sendQQPassive(task.chatType, task.target, task.msgId, seq, text, {
+        mentionOpenid: task.userOpenid,
+        userName: task.userName || "",
+      });
+      pending.next_seq = seq + 1;
+      log("info", `已发送任务通知：msg_id=${task.msgId}`);
+      return;
+    } catch (e) {
+      log("warn", `被动发送任务通知失败，改发主动消息：${e.message}`);
+    }
+  }
+  try {
+    await sendQQActive(task.chatType, task.target, text, {
+      mentionOpenid: task.userOpenid,
+      userName: task.userName || "",
+    });
+    log("info", `已用主动消息发送任务通知：msg_id=${task.msgId}`);
+  } catch (e) {
+    log("error", `发送任务通知失败：msg_id=${task.msgId}：${e.message}`);
+  }
+}
+
+function clearTaskPoll(chatKey) {
+  const t = pollTimers.get(chatKey);
+  if (t) {
+    clearTimeout(t);
+    pollTimers.delete(chatKey);
+  }
+}
+function scheduleTaskPoll(chatKey, delay = 2500) {
+  clearTaskPoll(chatKey);
+  const t = setTimeout(() => {
+    pollTimers.delete(chatKey);
+    pollActiveTask(chatKey).catch((e) => {
+      log("error", `轮询任务状态异常：${e.message}`);
+      scheduleTaskPoll(chatKey, 5000);
+    });
+  }, delay);
+  if (t.unref) t.unref();
+  pollTimers.set(chatKey, t);
+}
+
+async function dispatchNext(chatKey) {
+  if (state.activeTasks[chatKey]) return;
+  const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+  if (!waiting.length) return;
+  const task = waiting.shift();
+  if (waiting.length) state.queues[chatKey] = waiting;
+  else delete state.queues[chatKey];
+  const contextText = buildContextText(chatKey, { maxUserTs: task.enqueuedAt, excludeMsgId: task.msgId });
+  const norm = {
+    msgId: task.msgId,
+    chatType: task.chatType,
+    chatKey,
+    target: task.target,
+    userOpenid: task.userOpenid,
+    groupOpenid: chatKey.startsWith("group:") ? task.target : "",
+    userName: task.userName,
+    wakeReason: task.wakeReason,
+    eventType: task.eventType,
+    content: task.content,
+    timestamp: task.timestamp,
+  };
+  const payload = buildPayload(norm, "task", contextText);
+  state.activeTasks[chatKey] = { task, callId: "", startedAt: Date.now() };
+  pruneState();
+  saveState();
+  log("info", `开始处理排队任务：msg_id=${task.msgId} chat_key=${chatKey}`);
+  const result = await forwardToOrca(payload);
+  if (!result.ok) {
+    log("error", `转发排队任务失败：${result.error}（msg_id=${task.msgId}）`);
+    await finishTask(chatKey, "failed");
+    return;
+  }
+  if (result.status === "ignored") {
+    log("info", `排队任务被 Orca 过滤器忽略：msg_id=${task.msgId} chat_key=${chatKey}`);
+    await finishTask(chatKey, "ignored");
+    return;
+  }
+  const active = state.activeTasks[chatKey];
+  if (active && active.task?.msgId === task.msgId) {
+    active.callId = result.callId || "";
+    active.status = result.status || "queued";
+    if (chatKey.startsWith("group:")) state.groupWindows[task.target] = Date.now();
+    pruneState();
+    saveState();
+  }
+  log("info", `已派发排队任务到 Orca：msg_id=${task.msgId} callId=${result.callId || "?"} chat_key=${chatKey}`);
+  scheduleTaskPoll(chatKey, 2000);
+}
+
+async function finishTask(chatKey, status) {
+  const active = state.activeTasks[chatKey];
+  if (!active) {
+    await dispatchNext(chatKey);
+    return;
+  }
+  const task = active.task || { msgId: "", chatKey, chatType: "group", target: "", userName: "" };
+  clearTaskPoll(chatKey);
+  delete state.activeTasks[chatKey];
+  if (status === "completed") {
+    log("info", `排队任务完成：msg_id=${task.msgId} chat_key=${chatKey}`);
+    if (!task.replied) {
+      await sendNoticeToChat(task, "这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～");
+    }
+  } else if (status === "ignored") {
+    removeContextEntry(chatKey, task.msgId);
+    delete state.pending[task.msgId];
+    log("warn", `排队任务被忽略：msg_id=${task.msgId} chat_key=${chatKey}`);
+  } else if (status === "timeout") {
+    state.cancelled[task.msgId] = Date.now();
+    log("warn", `排队任务超时：msg_id=${task.msgId} chat_key=${chatKey}`);
+    await sendNoticeToChat(task, "不好意思，这条处理超时了，麻烦再发一次，我马上重试～");
+    delete state.pending[task.msgId];
+  } else {
+    state.cancelled[task.msgId] = Date.now();
+    log("warn", `排队任务未成功完成（${status}）：msg_id=${task.msgId} chat_key=${chatKey}`);
+    await sendNoticeToChat(task, "不好意思，这条没处理成功，稍后再发我试试吧～");
+    delete state.pending[task.msgId];
+  }
+  pruneState();
+  saveState();
+  await dispatchNext(chatKey);
+}
+
+async function pollActiveTask(chatKey) {
+  const active = state.activeTasks[chatKey];
+  if (!active) return;
+  const timeoutMs = Math.max(1, Number(cfg.taskTimeoutMinutes) || 15) * 60 * 1000;
+  if (Date.now() - active.startedAt > timeoutMs) {
+    await finishTask(chatKey, "timeout");
+    return;
+  }
+  if (!active.callId) {
+    if (active.task?.replied) {
+      await finishTask(chatKey, "completed");
+      return;
+    }
+    scheduleTaskPoll(chatKey, 3000);
+    return;
+  }
+  let callState = "";
+  try {
+    const states = await getWebhookCallStates();
+    callState = states.get(active.callId) || "";
+  } catch (e) {
+    log("warn", `查询 Orca 任务状态失败：${e.message}`);
+    scheduleTaskPoll(chatKey, 5000);
+    return;
+  }
+  if (callState === "ignored") {
+    await finishTask(chatKey, "ignored");
+    return;
+  }
+  if (TERMINAL_CALL_STATES.has(callState)) {
+    await finishTask(chatKey, callState === "completed" ? "completed" : callState);
+    return;
+  }
+  scheduleTaskPoll(chatKey, 2500);
+}
+
+function resumeTaskQueues() {
+  for (const chatKey of Object.keys(state.activeTasks)) {
+    const active = state.activeTasks[chatKey];
+    if (!active || !active.task) {
+      delete state.activeTasks[chatKey];
+      continue;
+    }
+    if (!active.callId) {
+      const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+      state.queues[chatKey] = [active.task, ...waiting];
+      delete state.activeTasks[chatKey];
+      log("info", `恢复未派发任务：msg_id=${active.task.msgId} chat_key=${chatKey}`);
+    } else {
+      log("info", `恢复轮询未完成任务：msg_id=${active.task.msgId} call_id=${active.callId} chat_key=${chatKey}`);
+      scheduleTaskPoll(chatKey, 2000);
+    }
+  }
+  saveState();
+  for (const chatKey of Object.keys(state.queues)) {
+    if (!state.activeTasks[chatKey]) {
+      dispatchNext(chatKey).catch((e) => log("error", `恢复队列派发失败：${e.message}`));
+    }
+  }
+}
+
+async function handleGroupFullMessage(d) {
+  const groupOpenid = String(d?.group_openid || "");
+  const msgId = d?.id ? String(d.id) : "";
+  if (!groupOpenid || !msgId) {
+    log("warn", "群全量消息缺少 group_openid 或 id，忽略");
+    return;
+  }
+  const author = d?.author || {};
+  if (author.bot === true) return;
+  const chatKey = `group:${groupOpenid}`;
+  if (!isChatAllowed(chatKey)) {
+    log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
+    return;
+  }
+  if (state.seen[msgId]) {
+    log("debug", `忽略重复的群消息：msg_id=${msgId}`);
+    return;
+  }
+  const userOpenid = String(author.member_openid || "");
+  const userName = String(author.member_nickname || author.username || "");
+  const content = formatIncomingContent(d);
+
+  const queueCmd = detectQueueCommand(content);
+  if (queueCmd) {
+    state.seen[msgId] = Date.now();
+    pruneState();
+    saveState();
+    await handleQueueCommand(queueCmd, {
+      chatType: "group",
+      target: groupOpenid,
+      chatKey,
+      msgId,
+      userOpenid,
+      userName,
+    });
+    return;
+  }
+
+  const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
+  const mentioned = mentions.some((m) => m && m.is_you === true);
+  const keyword = matchWakeKeyword(content);
+  const now = Date.now();
+  const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
+  const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
+  const inWindow = windowMs > 0 && lastActive > 0 && now - lastActive <= windowMs;
+  const wakeReason = mentioned ? "mention" : keyword ? "keyword" : inWindow ? "followup" : "";
+  const hasAttachments = Array.isArray(d?.attachments) && d.attachments.length > 0;
+
+  if (!wakeReason || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(content))) {
+    appendContext(chatKey, {
+      role: "user",
+      text: truncate(content || "(空消息)", 1000),
+      name: userName || undefined,
+      msgId,
+      ts: now,
+    });
+    state.seen[msgId] = now;
+    pruneState(now);
+    saveState();
+    log("debug", `未唤醒群消息已存入上下文：msg_id=${msgId} group_openid=${groupOpenid}`);
+    return;
+  }
+
+  await handleMessage("group", d, {
+    eventType: "GROUP_MESSAGE_CREATE",
+    wakeReason,
+    content,
+    userName,
+  });
+}
+
+async function handleEvent(t, d) {
+  if (t === "C2C_MESSAGE_CREATE") {
+    await handleMessage("c2c", d, { wakeReason: "direct" });
+    return;
+  }
+  if (t === "GROUP_AT_MESSAGE_CREATE") {
+    await handleMessage("group", d, { wakeReason: "mention" });
+    return;
+  }
+  if (t === "GROUP_MESSAGE_CREATE") {
+    await handleGroupFullMessage(d || {});
+    return;
+  }
+  if (t === "GROUP_BOT_RECV_SCOPE_CHANGE") {
+    log(
+      "info",
+      `群 ${d?.group_openid || ""} 消息接收范围变更：${d?.previous_recv_msg_setting || "?"} -> ${d?.recv_msg_setting || "?"}（all=可获取群内全部消息）`,
+    );
+    return;
+  }
+  if (t === "GROUP_BOT_PROACTIVE_MSG_CHANGE") {
+    log("info", `群主动消息开关变更：${truncate(JSON.stringify(d), 300)}`);
+    return;
+  }
+  if (t === "FRIEND_ADD" || t === "GROUP_ADD_ROBOT") {
+    log("info", `机器人事件 ${t}：${truncate(JSON.stringify(d), 300)}`);
+    return;
+  }
+  log("debug", `忽略事件 ${t}`);
+}
+
+// ---------- 出站：本地回复接口 -> QQ 发消息 API ----------
+function splitReply(text, maxLen) {
+  const clean = String(text ?? "").replace(/\r\n/g, "\n").trim();
+  if (!clean) return [];
+  const parts = [];
+  let rest = clean;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf("\n", maxLen);
+    if (cut < Math.floor(maxLen * 0.5)) cut = maxLen;
+    const piece = rest.slice(0, cut).trim();
+    if (piece) parts.push(piece);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+async function handleReply(body) {
+  const msgId = typeof body?.msg_id === "string" ? body.msg_id.trim() : "";
+  const text = typeof body?.text === "string" ? body.text : "";
+  if (!msgId) throw httpError(400, "缺少 msg_id");
+  if (!text.trim()) throw httpError(400, "text 为空");
+
+  const now = Date.now();
+  pruneState(now);
+  if (state.cancelled && state.cancelled[msgId]) {
+    throw httpError(410, "这条任务已超时或取消，无法再回复");
+  }
+  let pending = state.pending[msgId];
+  let chatType;
+  let target;
+  let chatKey;
+  let seq;
+
+  if (pending) {
+    if (now > pending.expires_at) {
+      delete state.pending[msgId];
+      saveState();
+      throw httpError(410, "已超过 QQ 被动回复窗口（60 分钟），无法再回复这条消息");
+    }
+    if (body.chat_type && body.chat_type !== pending.chat_type) {
+      throw httpError(400, `chat_type 与收到的消息不一致（应为 ${pending.chat_type}）`);
+    }
+    if (body.target && String(body.target) !== pending.target) {
+      throw httpError(400, `target 与收到的消息不一致（应为 ${pending.target}）`);
+    }
+    chatType = pending.chat_type;
+    target = pending.target;
+    chatKey = pending.chat_key;
+    seq = Number(pending.next_seq) || 1;
+  } else {
+    // 桥接重启等导致内存映射丢失时，用事件字段兜底
+    if (body.chat_type !== "c2c" && body.chat_type !== "group") {
+      throw httpError(404, "未找到该 msg_id 对应的消息，且未提供有效的 chat_type");
+    }
+    if (!body.target) throw httpError(404, "未找到该 msg_id 对应的消息，且缺少 target");
+    chatType = body.chat_type;
+    target = String(body.target);
+    chatKey = chatType === "c2c" ? `c2c:${target}` : `group:${target}`;
+    seq = 1;
+    // 允许的私聊/群由 Orca「QQ 消息」卡片的 Only when 过滤条件控制
+    // 补建 pending，让后续分段和二次调用可用
+    pending = {
+      chat_type: chatType,
+      target,
+      chat_key: chatKey,
+      next_seq: seq,
+      user_openid: body.user_openid || "",
+      user_name: body.user_name || "",
+      created_at: now,
+      expires_at: now + replyWindowMs,
+    };
+    state.pending[msgId] = pending;
+  }
+
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const configuredMax = Math.max(1, Number(cfg.maxRepliesPerMessage) || 5);
+  const maxReplies = chatType === "c2c" ? Math.min(4, configuredMax) : configuredMax;
+  const maxSlots = Math.max(1, maxReplies - (seq - 1));
+  let parts = splitReply(text, maxLen);
+  if (!parts.length) throw httpError(400, "text 为空");
+  if (parts.length > maxSlots) {
+    const kept = parts.slice(0, maxSlots - 1);
+    const tail = parts.slice(maxSlots - 1).join("\n");
+    const notice = "…（内容过长已截断）";
+    kept.push(truncate(tail, Math.max(10, maxLen - notice.length)) + notice);
+    parts = kept;
+  }
+
+  const mentionOpenid = chatType === "group" ? pending.user_openid || body.user_openid || "" : "";
+  const mentionName = pending.user_name || body.user_name || "";
+  const seqStart = seq;
+  const sentIds = [];
+  let partIndex = 0;
+  for (const part of parts) {
+    if (seq > maxReplies) {
+      throw httpError(429, `同一 msg_id 最多回复 ${maxReplies} 条，已达上限`);
+    }
+    try {
+      const data = await sendQQPassive(
+        chatType,
+        target,
+        msgId,
+        seq,
+        part,
+        partIndex === 0 ? { mentionOpenid, userName: mentionName } : {},
+      );
+      sentIds.push(data?.id || "");
+      log("info", `已回复 QQ ${chatType}：msg_id=${msgId} msg_seq=${seq} 长度=${part.length}`);
+      seq += 1;
+      partIndex += 1;
+      pending.next_seq = seq;
+      saveState();
+    } catch (e) {
+      log("error", `回复 QQ 失败（msg_id=${msgId} msg_seq=${seq}）：${e.message}`);
+      // 避免下次重试撞上相同的 msg_id + msg_seq
+      pending.next_seq = seq + 1;
+      saveState();
+      const err = httpError(502, `发送到 QQ 失败：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+  }
+
+  // 记录助理回复到会话上下文；群聊刷新续聊窗口
+  const ctxList = state.contexts[chatKey] || [];
+  ctxList.push({ role: "assistant", text: truncate(text.trim(), 1000), ts: Date.now() });
+  state.contexts[chatKey] = ctxList.slice(-40);
+  if (chatType === "group") state.groupWindows[target] = Date.now();
+  const activeTask = state.activeTasks[chatKey];
+  if (activeTask?.task?.msgId === msgId) activeTask.task.replied = true;
+  const queuedTask = (state.queues[chatKey] || []).find((t) => t && t.msgId === msgId);
+  if (queuedTask) queuedTask.replied = true;
+  saveState();
+
+  return { ok: true, sent: sentIds.length, msg_seq_start: seqStart, message_ids: sentIds };
+}
+
+// 主动消息：不带 msg_id 直接发送（QQ 官方群/单聊主动消息，受平台频控与用户「允许主动发送」设置限制）
+async function handleActiveSend(body) {
+  const chatType = body?.chat_type;
+  const target = typeof body?.target === "string" ? body.target.trim() : "";
+  const text = typeof body?.text === "string" ? body.text : "";
+  if (chatType !== "c2c" && chatType !== "group") throw httpError(400, "chat_type 必须是 c2c 或 group");
+  if (!target) throw httpError(400, "缺少 target（群聊为 group_openid，单聊为 user_openid）");
+  if (!text.trim()) throw httpError(400, "text 为空");
+
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const maxParts = 5;
+  let parts = splitReply(text, maxLen);
+  if (!parts.length) throw httpError(400, "text 为空");
+  if (parts.length > maxParts) {
+    const kept = parts.slice(0, maxParts - 1);
+    const tail = parts.slice(maxParts - 1).join("\n");
+    const notice = "…（内容过长已截断）";
+    kept.push(truncate(tail, Math.max(10, maxLen - notice.length)) + notice);
+    parts = kept;
+  }
+
+  const apiPath =
+    chatType === "c2c"
+      ? `/v2/users/${encodeURIComponent(target)}/messages`
+      : `/v2/groups/${encodeURIComponent(target)}/messages`;
+  const sentIds = [];
+  for (const part of parts) {
+    try {
+      const data = await qqApi("POST", apiPath, { msg_type: 0, content: part });
+      sentIds.push(data?.id || "");
+      log("info", `已主动发送 QQ ${chatType} 消息：target=${target} 长度=${part.length}`);
+    } catch (e) {
+      log("error", `主动发送 QQ ${chatType} 消息失败（target=${target}）：${e.message}`);
+      const err = httpError(502, `主动发送到 QQ 失败：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+  }
+
+  const chatKey = chatType === "c2c" ? `c2c:${target}` : `group:${target}`;
+  appendContext(chatKey, { role: "assistant", text: truncate(text.trim(), 1000), ts: Date.now() });
+  if (chatType === "group") state.groupWindows[target] = Date.now();
+  saveState();
+  return { ok: true, sent: sentIds.length, message_ids: sentIds };
+}
+
+// ---------- 本地 HTTP 回复接口 ----------
+const server = http.createServer(async (req, res) => {
+  const send = (statusCode, obj) => {
+    res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(obj));
+  };
+  try {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (req.method === "GET" && urlPath === "/health") {
+      return send(200, {
+        ok: true,
+        ws_connected: wsConnected,
+        has_token: Boolean(tokenState.token),
+        bot_username: botUsername,
+        queues_waiting: Object.values(state.queues || {}).reduce((a, l) => a + (Array.isArray(l) ? l.length : 0), 0),
+        queues_active: Object.keys(state.activeTasks || {}).length,
+      });
+    }
+    if (req.method === "POST" && urlPath === "/shutdown") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      send(200, { ok: true });
+      setTimeout(() => process.exit(0), 100);
+      return;
+    }
+    if (req.method !== "POST" || (urlPath !== "/reply" && urlPath !== "/send")) {
+      return send(404, { ok: false, error: "not found" });
+    }
+    const auth = req.headers["authorization"] || "";
+    if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+    const body = await readJsonBody(req);
+    const result = urlPath === "/reply" ? await handleReply(body) : await handleActiveSend(body);
+    return send(200, result);
+  } catch (e) {
+    const code = e.statusCode || 500;
+    log("error", `本地回复接口错误：${e.message}`);
+    return send(code, { ok: false, error: e.message, sent: e.sent || 0 });
+  }
+});
+
+// ---------- QQ WebSocket 网关 ----------
+let ws = null;
+let wsConnected = false;
+let botUsername = "";
+let sessionId = "";
+let lastSeq = 0;
+let heartbeatTimer = null;
+let heartbeatAwaitingAck = false;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let shuttingDown = false;
+let queue = Promise.resolve();
+
+function enqueue(task) {
+  queue = queue.then(task).catch((e) => log("error", `事件处理异常：${e.message}`));
+  return queue;
+}
+function clearHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  heartbeatAwaitingAck = false;
+}
+function sendHeartbeat() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (heartbeatAwaitingAck) {
+    log("warn", "心跳超时未收到 ACK，主动重连");
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  heartbeatAwaitingAck = true;
+  try {
+    ws.send(JSON.stringify({ op: 1, d: lastSeq }));
+  } catch (e) {
+    log("warn", `发送心跳失败：${e.message}`);
+  }
+}
+function startHeartbeat(intervalMs) {
+  clearHeartbeat();
+  const interval = Math.max(5000, Number(intervalMs) || 30000);
+  heartbeatTimer = setInterval(sendHeartbeat, interval);
+}
+
+async function sendIdentify() {
+  try {
+    const token = await getAccessToken();
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        op: 2,
+        d: { token: `QQBot ${token}`, intents: 1 << 25, shard: [0, 1] },
+      }),
+    );
+    log("info", "已发送 Identify（订阅群聊与 C2C 消息）");
+  } catch (e) {
+    log("error", `Identify 失败：${e.message}`);
+    try {
+      ws?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+async function sendResume() {
+  try {
+    const token = await getAccessToken();
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        op: 6,
+        d: { token: `QQBot ${token}`, session_id: sessionId, seq: lastSeq },
+      }),
+    );
+    log("info", `已发送 Resume（seq=${lastSeq}）`);
+  } catch (e) {
+    log("error", `Resume 失败：${e.message}，改为 Identify`);
+    sessionId = "";
+    lastSeq = 0;
+    await sendIdentify();
+  }
+}
+
+async function handleGatewayMessage(msg) {
+  const op = msg?.op;
+  if (op === 10) {
+    // Hello
+    startHeartbeat(msg?.d?.heartbeat_interval);
+    if (sessionId && lastSeq > 0) await sendResume();
+    else await sendIdentify();
+    return;
+  }
+  if (op === 0) {
+    if (typeof msg.s === "number" && msg.s > 0) lastSeq = msg.s;
+    const t = msg.t;
+    if (t === "READY") {
+      sessionId = String(msg?.d?.session_id || "");
+      wsConnected = true;
+      reconnectAttempts = 0;
+      botUsername = String(msg?.d?.user?.username || msg?.d?.user?.id || "");
+      log("info", `QQ 机器人已就绪：${botUsername || "unknown"}（session 已保存）`);
+      return;
+    }
+    if (t === "RESUMED") {
+      wsConnected = true;
+      reconnectAttempts = 0;
+      log("info", "QQ 网关会话已恢复（RESUMED）");
+      return;
+    }
+    await handleEvent(t, msg.d || {});
+    return;
+  }
+  if (op === 1) {
+    sendHeartbeat();
+    return;
+  }
+  if (op === 11) {
+    heartbeatAwaitingAck = false;
+    return;
+  }
+  if (op === 7) {
+    log("info", "网关要求重连（OP 7）");
+    try {
+      ws?.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  if (op === 9) {
+    log("warn", "网关会话无效（OP 9），重新 Identify");
+    sessionId = "";
+    lastSeq = 0;
+    try {
+      ws?.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  log("debug", `未知 op=${op}`);
+}
+
+function scheduleReconnect() {
+  if (shuttingDown || reconnectTimer) return;
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempts, 5));
+  reconnectAttempts += 1;
+  log("info", `${Math.round(delay / 1000)} 秒后重连 QQ 网关`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectGateway();
+  }, delay);
+}
+
+async function connectGateway() {
+  if (shuttingDown) return;
+  clearHeartbeat();
+  let url;
+  try {
+    url = await resolveGatewayUrl();
+  } catch (e) {
+    log("error", `解析 QQ 网关地址失败：${e.message}`);
+    scheduleReconnect();
+    return;
+  }
+  log("info", `连接 QQ 网关：${url}`);
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch (e) {
+    log("error", `创建 WebSocket 失败：${e.message}`);
+    scheduleReconnect();
+    return;
+  }
+  ws = socket;
+  socket.addEventListener("open", () => log("info", "WebSocket 已连接，等待 Hello"));
+  socket.addEventListener("message", (ev) => {
+    enqueue(async () => {
+      let raw = ev.data;
+      if (typeof raw !== "string") {
+        if (raw instanceof ArrayBuffer) raw = Buffer.from(raw).toString("utf8");
+        else if (typeof raw?.text === "function") raw = await raw.text();
+        else raw = String(raw);
+      }
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        log("debug", "收到非 JSON 帧，忽略");
+        return;
+      }
+      await handleGatewayMessage(msg);
+    });
+  });
+  socket.addEventListener("close", (ev) => {
+    if (ws === socket) ws = null;
+    wsConnected = false;
+    clearHeartbeat();
+    log("warn", `WebSocket 已关闭：code=${ev.code} reason=${ev.reason || ""}`);
+    if (ev.code === 4004) {
+      log("warn", "鉴权失败（4004），刷新 access_token");
+      tokenState.token = "";
+      tokenState.expiresAt = 0;
+    }
+    if (ev.code === 9001 || ev.code === 9005) {
+      sessionId = "";
+      lastSeq = 0;
+    }
+    scheduleReconnect();
+  });
+  socket.addEventListener("error", (ev) => {
+    log("warn", `WebSocket 错误：${ev?.message || ev?.error?.message || "unknown"}`);
+  });
+}
+
+// ---------- 启动与退出 ----------
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("info", "收到退出信号，正在停止桥接");
+  clearHeartbeat();
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  try {
+    ws?.close();
+  } catch {
+    /* ignore */
+  }
+  try {
+    server.close();
+  } catch {
+    /* ignore */
+  }
+  saveState();
+  setTimeout(() => process.exit(0), 300).unref();
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+process.on("uncaughtException", (e) => log("error", `未捕获异常：${e.stack || e.message}`));
+process.on("unhandledRejection", (e) => log("error", `未处理的 Promise 拒绝：${e?.stack || e}`));
+
+loadState();
+server.on("error", (e) => {
+  log("error", `本地回复接口启动失败（端口 ${cfg.replyPort}）：${e.message}`);
+  process.exit(1);
+});
+server.listen(cfg.replyPort, "127.0.0.1", () => {
+  log("info", "QQBot 连接器启动（只对接 QQ 官方机器人）");
+  log("info", `本地回复接口已监听 127.0.0.1:${cfg.replyPort}`);
+  log("info", "允许的私聊/群由 Orca「QQ 消息」卡片的 Only when 过滤条件（body.chat_key in ...）控制");
+  refreshRuntimeConfig();
+  setInterval(refreshRuntimeConfig, 20000).unref();
+  if (state.activeTasks || state.queues) {
+    try {
+      resumeTaskQueues();
+    } catch (e) {
+      log("warn", `恢复任务队列失败：${e.message}`);
+    }
+  }
+  connectGateway();
+});
