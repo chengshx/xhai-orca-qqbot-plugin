@@ -677,6 +677,7 @@ async function buildStatusPayload(bundle) {
       running: Boolean(bridgeChild),
       wsConnected: Boolean(configured && health?.ws_connected),
       botUsername: configured ? health?.bot_username || "" : "",
+      botAvatar: configured ? health?.bot_avatar || "" : "",
       queuesActive: configured ? health?.queues_active ?? 0 : 0,
       queuesWaiting: configured ? health?.queues_waiting ?? 0 : 0,
       lastError: lastBridgeError,

@@ -290,6 +290,34 @@ function applyStatus(res, { quiet = false } = {}) {
   $("statusSubtitle").textContent = heroSubtitle;
   $("statusSubtitle").title = heroSubtitle;
 
+  const emblem = $("statusEmblem");
+  const emblemIcon = $("statusEmblemIcon");
+  const avatarImg = $("statusAvatar");
+  if (emblem && emblemIcon && avatarImg) {
+    const rawAvatar = String(st.botAvatar || "").trim();
+    const avatarUrl = /^http:\/\//i.test(rawAvatar) ? rawAvatar.replace(/^http:\/\//i, "https://") : rawAvatar;
+    if (avatarUrl) {
+      if (avatarImg.dataset.src !== avatarUrl) {
+        avatarImg.dataset.src = avatarUrl;
+        avatarImg.onload = () => {
+          avatarImg.classList.remove("hidden");
+          emblemIcon.classList.add("hidden");
+          emblem.classList.add("has-avatar");
+        };
+        avatarImg.onerror = () => {
+          avatarImg.classList.add("hidden");
+          emblemIcon.classList.remove("hidden");
+          emblem.classList.remove("has-avatar");
+        };
+        avatarImg.src = avatarUrl;
+      }
+    } else {
+      avatarImg.classList.add("hidden");
+      emblemIcon.classList.remove("hidden");
+      emblem.classList.remove("has-avatar");
+    }
+  }
+
   const setKpi = (id, text, tone) => {
     const node = $(id);
     if (!node) return;

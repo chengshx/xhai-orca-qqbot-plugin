@@ -2076,3 +2076,21 @@ label.check input[type="checkbox"]:focus-visible {
     transform: translate(-50%, 0) scale(1);
   }
 }
+
+/* v0.5.5 — bot avatar inside the status emblem */
+.status-emblem .status-avatar {
+  border-radius: 12px;
+  display: block;
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
+.status-emblem .status-avatar.hidden,
+.status-emblem svg.hidden {
+  display: none !important;
+}
+
+.status-emblem.has-avatar {
+  background: var(--orca-muted);
+}

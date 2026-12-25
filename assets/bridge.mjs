@@ -1966,6 +1966,7 @@ const server = http.createServer(async (req, res) => {
         ws_connected: wsConnected,
         has_token: Boolean(tokenState.token),
         bot_username: botUsername,
+        bot_avatar: botAvatar,
         queues_waiting: Object.values(state.queues || {}).reduce((a, l) => a + (Array.isArray(l) ? l.length : 0), 0),
         queues_active: Object.keys(state.activeTasks || {}).length,
       });
@@ -2016,8 +2017,21 @@ const server = http.createServer(async (req, res) => {
 let ws = null;
 let wsConnected = false;
 let botUsername = "";
+let botAvatar = "";
 let sessionId = "";
 let lastSeq = 0;
+async function refreshBotProfile() {
+  try {
+    const data = await qqApi("GET", "/users/@me");
+    if (data && typeof data === "object") {
+      if (data.avatar) botAvatar = String(data.avatar);
+      if (data.username) botUsername = String(data.username);
+      log("info", `已获取机器人资料：${botUsername || "unknown"}${botAvatar ? "（含头像）" : "（无头像字段）"}`);
+    }
+  } catch (e) {
+    log("warn", `获取机器人资料失败（头像稍后重试）：${e.message}`);
+  }
+}
 let heartbeatTimer = null;
 let heartbeatAwaitingAck = false;
 let reconnectTimer = null;
@@ -2117,6 +2131,7 @@ async function handleGatewayMessage(msg) {
       reconnectAttempts = 0;
       botUsername = String(msg?.d?.user?.username || msg?.d?.user?.id || "");
       log("info", `QQ 机器人已就绪：${botUsername || "unknown"}（session 已保存）`);
+      void refreshBotProfile();
       return;
     }
     if (t === "RESUMED") {
