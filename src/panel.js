@@ -878,16 +878,15 @@ async function init() {
     const defaults =
       personalizeMeta.defaults && Array.isArray(personalizeMeta.defaults.commands) ? personalizeMeta.defaults.commands : [];
     renderCommandEditor(JSON.parse(JSON.stringify(defaults)));
-    showToast("已填入默认固定指令，点「保存个性化设置」生效", "info", 4000);
+    showToast("已填入默认固定指令，点右上角「保存」生效", "info", 4000);
   });
   wire("resetPhrasesBtn", async () => {
     const defaults =
       personalizeMeta.defaults && personalizeMeta.defaults.phrases ? personalizeMeta.defaults.phrases : {};
     renderPhraseEditor(JSON.parse(JSON.stringify(defaults)));
-    showToast("已填入默认提示语，点「保存个性化设置」生效", "info", 4000);
+    showToast("已填入默认提示语，点右上角「保存」生效", "info", 4000);
   });
   wire("savePersonalizeBtn", savePersonalize);
-  wire("savePersonalizeBtnBottom", savePersonalize);
 
   wire("loadBotsBtn", async () => {
     await loadBots();
