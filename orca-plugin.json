@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "xhai-qqbot",
   "name": "Xhai QQBot",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "在 Orca 里配置并运行 QQ 官方机器人连接器：QQ 私聊 / 群 @ / 关键词唤醒 / 续聊 / 任务队列与实时任务看板 / 最近拦截会话一键加白名单 / 可自定义固定指令与随机提示语 / 主动发送，附带页签式客户端配置面板与连接状态。",
   "author": {
     "name": "程少 (xhai)"

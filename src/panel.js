@@ -641,7 +641,20 @@ function fieldLabel(text, control) {
   return label;
 }
 
-function createCommandRow(cmd) {
+function updateCommandIndexes() {
+  const list = $("commandList");
+  if (!list) return;
+  const cards = Array.from(list.querySelectorAll(".command-card"));
+  cards.forEach((card, i) => {
+    const idx = card.querySelector(".cmd-index");
+    if (idx) idx.textContent = `指令 ${i + 1}`;
+  });
+  if (!cards.length && !list.querySelector(".command-empty")) {
+    list.append(el("div", "command-empty", "还没有固定指令，点「新增指令」添加，或点「恢复默认」。"));
+  }
+}
+
+function createCommandRow(cmd, { open = false } = {}) {
   const actions =
     Array.isArray(personalizeMeta.actions) && personalizeMeta.actions.length
       ? personalizeMeta.actions
@@ -653,21 +666,33 @@ function createCommandRow(cmd) {
           { value: "text", label: "随机回复（固定文本）" },
         ];
   const card = el("div", "command-card");
+
   const head = el("div", "command-head");
-  head.append(el("strong", "", "固定指令"));
-  const controls = el("div", "row");
-  const enableLabel = el("label", "check");
+  head.setAttribute("role", "button");
+  head.setAttribute("tabindex", "0");
+  head.setAttribute("aria-expanded", "false");
+
+  const indexEl = el("span", "cmd-index", "指令");
+  const summaryEl = el("span", "cmd-summary", "");
+  const delBtn = el("button", "btn ghost sm cmd-delete", "删除");
+  delBtn.type = "button";
+  delBtn.title = "删除这条指令";
+
+  const enableLabel = el("label", "check cmd-switch");
+  enableLabel.title = "启用 / 停用";
   const enable = document.createElement("input");
   enable.type = "checkbox";
   enable.dataset.field = "enabled";
+  enable.setAttribute("aria-label", "启用指令");
   enable.checked = cmd.enabled !== false;
-  enableLabel.append(enable, document.createTextNode("启用"));
-  const delBtn = el("button", "btn ghost sm", "删除");
-  delBtn.type = "button";
-  delBtn.addEventListener("click", () => card.remove());
-  controls.append(enableLabel, delBtn);
-  head.append(controls);
+  enableLabel.append(enable);
+
+  const chevron = el("span", "cmd-chevron");
+  chevron.setAttribute("aria-hidden", "true");
+  head.append(indexEl, summaryEl, delBtn, enableLabel, chevron);
   card.append(head);
+
+  const body = el("div", "command-body hidden");
 
   const trigger = document.createElement("input");
   trigger.type = "text";
@@ -675,7 +700,7 @@ function createCommandRow(cmd) {
   trigger.dataset.field = "trigger";
   trigger.placeholder = "例如：任务进度,进度";
   trigger.autocomplete = "off";
-  card.append(fieldLabel("触发词（逗号分隔多个别名）", trigger));
+  body.append(fieldLabel("触发词（逗号分隔多个别名）", trigger));
 
   const action = document.createElement("select");
   action.dataset.field = "action";
@@ -692,7 +717,7 @@ function createCommandRow(cmd) {
     action.append(opt);
   }
   action.value = cmd.action || "text";
-  card.append(fieldLabel("动作类型", action));
+  body.append(fieldLabel("动作类型", action));
 
   const desc = document.createElement("input");
   desc.type = "text";
@@ -700,7 +725,7 @@ function createCommandRow(cmd) {
   desc.dataset.field = "description";
   desc.placeholder = "显示在「帮助」指令里，可留空";
   desc.autocomplete = "off";
-  card.append(fieldLabel("说明", desc));
+  body.append(fieldLabel("说明", desc));
 
   const replies = document.createElement("textarea");
   replies.rows = 3;
@@ -708,11 +733,50 @@ function createCommandRow(cmd) {
   replies.dataset.field = "replies";
   replies.placeholder = "每行一条回复文案，每次随机选一条发送";
   const repliesLabel = fieldLabel("回复文案（随机回复专用，每行一条）", replies);
-  card.append(repliesLabel);
+  body.append(repliesLabel);
+  card.append(body);
 
   const updateVisibility = () => repliesLabel.classList.toggle("hidden", action.value !== "text");
-  action.addEventListener("change", updateVisibility);
+  const updateSummary = () => {
+    const trig = trigger.value.trim();
+    const actionLabel = action.options[action.selectedIndex]?.textContent || action.value;
+    summaryEl.textContent = trig ? `${trig} · ${actionLabel}` : `（未填写触发词） · ${actionLabel}`;
+    summaryEl.title = summaryEl.textContent;
+    card.classList.toggle("is-disabled", !enable.checked);
+  };
+  const setOpen = (next) => {
+    body.classList.toggle("hidden", !next);
+    head.setAttribute("aria-expanded", next ? "true" : "false");
+    card.classList.toggle("is-open", next);
+  };
+  trigger.addEventListener("input", updateSummary);
+  action.addEventListener("change", () => {
+    updateVisibility();
+    updateSummary();
+  });
+  enable.addEventListener("change", updateSummary);
+  head.addEventListener("click", (event) => {
+    if (event.target.closest("button, label, input")) return;
+    setOpen(body.classList.contains("hidden"));
+  });
+  head.addEventListener("keydown", (event) => {
+    if (event.target.closest("button, label, input")) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      setOpen(body.classList.contains("hidden"));
+    }
+  });
+  delBtn.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    card.remove();
+    updateCommandIndexes();
+  });
+  enableLabel.addEventListener("click", (event) => event.stopPropagation());
+
   updateVisibility();
+  updateSummary();
+  if (open) setOpen(true);
   return card;
 }
 
@@ -725,6 +789,7 @@ function renderCommandEditor(commands) {
     return;
   }
   for (const cmd of commands) list.append(createCommandRow(cmd || {}));
+  updateCommandIndexes();
 }
 
 function collectCommands() {
@@ -993,8 +1058,9 @@ async function init() {
     const list = $("commandList");
     if (!list) return;
     list.querySelector(".command-empty")?.remove();
-    const row = createCommandRow({ trigger: "", action: "text", description: "", replies: [], enabled: true });
+    const row = createCommandRow({ trigger: "", action: "text", description: "", replies: [], enabled: true }, { open: true });
     list.append(row);
+    updateCommandIndexes();
     const input = row.querySelector('[data-field="trigger"]');
     if (input) input.focus();
   });

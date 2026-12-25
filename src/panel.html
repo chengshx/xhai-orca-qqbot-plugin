@@ -15,7 +15,7 @@
               <span class="wordmark-text">Xhai QQBot</span>
               <span class="wordmark-spark" aria-hidden="true">✦</span>
             </h1>
-            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.5.1</div>
+            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.5.2</div>
           </div>
           <span id="statusBadge" class="badge neutral">加载中…</span>
         </div>
@@ -234,7 +234,7 @@
             </div>
           </div>
           <div class="muted small">
-            触发词可用逗号分隔多个别名；「随机回复」每行一条文案，每次随机选一条发送；「说明」会显示在「帮助」指令里。
+            点指令标题展开编辑；触发词可用逗号分隔多个别名；「随机回复」每行一条文案，每次随机选一条发送；「说明」会显示在「帮助」指令里。
           </div>
           <div id="commandList" class="command-list"></div>
         </section>
@@ -278,12 +278,16 @@
         </section>
 
         <div id="queueEmpty" class="card queue-empty hidden">
-          <svg class="empty-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 13.5 6.3 6.8A2 2 0 0 1 8.2 5.5h7.6a2 2 0 0 1 1.9 1.3L20 13.5" />
-            <path d="M4 13.5h4.2l.9 1.8h5.8l.9-1.8H20v4.2a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.7v-4.2Z" />
-          </svg>
-          <div>当前没有任务，队列空空的～</div>
-          <div class="muted small">有新任务时会自动出现在这里</div>
+          <div class="empty-icon-wrap">
+            <svg class="empty-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 13.5 6.3 6.8A2 2 0 0 1 8.2 5.5h7.6a2 2 0 0 1 1.9 1.3L20 13.5" />
+              <path d="M4 13.5h4.2l.9 1.8h5.8l.9-1.8H20v4.2a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.7v-4.2Z" />
+            </svg>
+          </div>
+          <div class="empty-copy">
+            <div class="empty-title">当前没有任务</div>
+            <div class="muted small">有新任务时会自动出现在这里</div>
+          </div>
         </div>
         <div id="queueSections" class="queue-sections"></div>
 
