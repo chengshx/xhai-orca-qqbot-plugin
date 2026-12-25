@@ -11,8 +11,11 @@
       <header class="top">
         <div class="title-row">
           <div class="title-block">
-            <h1>Xhai QQBot</h1>
-            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.4.1</div>
+            <h1 class="wordmark" aria-label="Xhai QQBot">
+              <span class="wordmark-text">Xhai QQBot</span>
+              <span class="wordmark-spark" aria-hidden="true">✦</span>
+            </h1>
+            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.5.0</div>
           </div>
           <span id="statusBadge" class="badge neutral">加载中…</span>
         </div>
@@ -86,11 +89,27 @@
           </label>
           <label>
             AppSecret
-            <input id="appSecret" type="password" placeholder="请填写 AppSecret" autocomplete="off" />
+            <div class="input-wrap">
+              <input id="appSecret" type="password" placeholder="请填写 AppSecret" autocomplete="off" />
+              <button type="button" class="reveal-btn" data-target="appSecret" aria-label="显示内容" title="显示 / 隐藏">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z" />
+                  <circle cx="12" cy="12" r="2.6" />
+                </svg>
+              </button>
+            </div>
           </label>
           <label>
             Webhook URL
-            <input id="webhookUrl" type="password" placeholder="粘贴「QQ 消息」自动化卡片 Copy URL" autocomplete="off" />
+            <div class="input-wrap">
+              <input id="webhookUrl" type="password" placeholder="粘贴「QQ 消息」自动化卡片 Copy URL" autocomplete="off" />
+              <button type="button" class="reveal-btn" data-target="webhookUrl" aria-label="显示内容" title="显示 / 隐藏">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z" />
+                  <circle cx="12" cy="12" r="2.6" />
+                </svg>
+              </button>
+            </div>
           </label>
           <div class="btn-row actions">
             <button class="btn primary sm" id="saveBasicsBtn">保存配置</button>
@@ -231,7 +250,14 @@
           <div class="muted small queue-legend">执行中 = Orca 正在处理；等待中 = 已交给 Orca、等它开始；待处理 = 在连接器里排队等前面的任务完成。</div>
         </section>
 
-        <div id="queueEmpty" class="card queue-empty hidden">当前没有任务，队列是空的～</div>
+        <div id="queueEmpty" class="card queue-empty hidden">
+          <svg class="empty-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 13.5 6.3 6.8A2 2 0 0 1 8.2 5.5h7.6a2 2 0 0 1 1.9 1.3L20 13.5" />
+            <path d="M4 13.5h4.2l.9 1.8h5.8l.9-1.8H20v4.2a1.8 1.8 0 0 1-1.8 1.8H5.8A1.8 1.8 0 0 1 4 17.7v-4.2Z" />
+          </svg>
+          <div>当前没有任务，队列空空的～</div>
+          <div class="muted small">有新任务时会自动出现在这里</div>
+        </div>
         <div id="queueSections" class="queue-sections"></div>
 
         <details class="card" id="recentCard">
@@ -245,7 +271,10 @@
         <section class="card">
           <div class="row space">
             <h2>日志</h2>
-            <button class="btn ghost sm" id="refreshLogsBtn">刷新</button>
+            <div class="row">
+              <button class="btn ghost sm" id="copyLogsBtn">复制</button>
+              <button class="btn ghost sm" id="refreshLogsBtn">刷新</button>
+            </div>
           </div>
           <pre id="logBox" class="logs">（点击「刷新」读取日志）</pre>
         </section>

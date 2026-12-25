@@ -51,6 +51,7 @@ const RECENT_STATUS_META = {
 let busy = false;
 let toastTimer = null;
 let currentStatus = null;
+let currentLogsText = "";
 let activeTab = "overview";
 let tasksBusy = false;
 let blockedBusy = false;
@@ -289,8 +290,53 @@ async function refreshLogs() {
   if (res.ok) {
     const box = $("logBox");
     const lines = res.lines || [];
-    box.textContent = lines.length ? lines.join("\n") : "（暂无日志）";
-    box.scrollTop = box.scrollHeight;
+    currentLogsText = lines.join("\n");
+    box.replaceChildren();
+    if (!lines.length) {
+      box.textContent = "（暂无日志）";
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const line of lines) {
+        const row = document.createElement("span");
+        let cls = "log-line";
+        if (/\[error\]/i.test(line)) cls += " log-error";
+        else if (/\[warn\]/i.test(line)) cls += " log-warn";
+        else if (/\[info\]/i.test(line)) cls += " log-info";
+        else if (/\[debug\]/i.test(line)) cls += " log-debug";
+        row.className = cls;
+        row.textContent = line;
+        frag.append(row);
+      }
+      box.append(frag);
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+}
+
+function setSecretVisible(targetId, visible) {
+  const input = $(targetId);
+  const btn = document.querySelector(`.reveal-btn[data-target="${targetId}"]`);
+  if (input) input.type = visible ? "text" : "password";
+  if (btn) {
+    btn.classList.toggle("active", visible);
+    btn.setAttribute("aria-label", visible ? "隐藏内容" : "显示内容");
+    btn.title = visible ? "隐藏内容" : "显示内容";
+  }
+}
+
+function copyTextFallback(text) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
   }
 }
 
@@ -364,6 +410,18 @@ function renderRecentRow(record) {
   return row;
 }
 
+function setQueueCount(id, value) {
+  const node = $(id);
+  if (!node) return;
+  const next = String(value);
+  if (node.textContent === next) return;
+  node.textContent = next;
+  node.classList.remove("bump");
+  void node.offsetWidth;
+  node.classList.add("bump");
+  node.addEventListener("animationend", () => node.classList.remove("bump"), { once: true });
+}
+
 function renderTasks(res) {
   const available = res.available !== false;
   const tasks = res.tasks || {};
@@ -376,9 +434,9 @@ function renderTasks(res) {
   const countPending = Number.isFinite(counts.pending) ? counts.pending : pending.length;
   const total = countRunning + countWaiting + countPending;
 
-  $("qCountRunning").textContent = String(countRunning);
-  $("qCountWaiting").textContent = String(countWaiting);
-  $("qCountPending").textContent = String(countPending);
+  setQueueCount("qCountRunning", countRunning);
+  setQueueCount("qCountWaiting", countWaiting);
+  setQueueCount("qCountPending", countPending);
 
   const hint = $("queueHint");
   if (!available) {
@@ -648,7 +706,7 @@ function renderPhraseEditor(phrases) {
     const details = el("details", "phrase-cat");
     const summary = el("summary");
     const values = phrases && Array.isArray(phrases[cat.id]) ? phrases[cat.id] : [];
-    summary.append(el("span", "", cat.label || cat.id), el("span", "phrase-count", `${values.length} 条`));
+    summary.append(el("span", "phrase-label", cat.label || cat.id), el("span", "phrase-count", `${values.length} 条`));
     details.append(summary);
     if (cat.placeholders) details.append(el("div", "muted small", `可用变量：${cat.placeholders}`));
     const ta = document.createElement("textarea");
@@ -781,6 +839,8 @@ async function saveConfig({ silent = false } = {}) {
     if (res.config) fillForm(res.config);
     $("appSecret").value = "";
     $("webhookUrl").value = "";
+    setSecretVisible("appSecret", false);
+    setSecretVisible("webhookUrl", false);
     applyStatus(res, { quiet: true });
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
@@ -795,7 +855,16 @@ async function saveConfig({ silent = false } = {}) {
 
 function wire(id, handler) {
   const node = $(id);
-  if (node) node.addEventListener("click", () => void withBusy(handler));
+  if (!node) return;
+  node.addEventListener("click", async () => {
+    if (busy) return;
+    node.classList.add("is-loading");
+    try {
+      await withBusy(handler);
+    } finally {
+      node.classList.remove("is-loading");
+    }
+  });
 }
 
 async function init() {
@@ -941,6 +1010,33 @@ async function init() {
     await refreshLogs();
     await refreshBlocked({ quiet: true });
     showToast("日志与拦截列表已刷新", "info", 1500);
+  });
+  wire("copyLogsBtn", async () => {
+    const text = currentLogsText || ($("logBox")?.textContent || "");
+    if (!text.trim()) {
+      showToast("暂无日志可复制", "info", 2000);
+      return;
+    }
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) copied = copyTextFallback(text);
+    if (copied) showToast("日志已复制", "ok", 2000);
+    else showToast("复制失败，请手动选择日志文本复制", "error", 6000);
+  });
+  document.querySelectorAll(".reveal-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.target;
+      const input = $(targetId);
+      if (!input) return;
+      setSecretVisible(targetId, input.type === "password");
+    });
   });
   wire("openQqBtn", async () => {
     try {
