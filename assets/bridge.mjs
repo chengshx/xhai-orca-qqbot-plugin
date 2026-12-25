@@ -108,7 +108,7 @@ const SEEN_TTL_MS = 10 * 60 * 1000;
 const SEEN_MAX = 500;
 const GROUP_WINDOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CANCELLED_TTL_MS = 70 * 60 * 1000;
-const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {} };
+const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {}, recentTasks: [] };
 function pruneState(now = Date.now()) {
   for (const [id, p] of Object.entries(state.pending)) {
     if (!p || now > (p.expires_at || 0)) delete state.pending[id];
@@ -139,6 +139,8 @@ function pruneState(now = Date.now()) {
     }
     if (list.length > 40) state.contexts[key] = list.slice(-40);
   }
+  if (!Array.isArray(state.recentTasks)) state.recentTasks = [];
+  else if (state.recentTasks.length > 20) state.recentTasks = state.recentTasks.slice(0, 20);
 }
 function loadState() {
   try {
@@ -152,6 +154,7 @@ function loadState() {
       if (saved.queues && typeof saved.queues === "object") state.queues = saved.queues;
       if (saved.activeTasks && typeof saved.activeTasks === "object") state.activeTasks = saved.activeTasks;
       if (saved.cancelled && typeof saved.cancelled === "object") state.cancelled = saved.cancelled;
+      if (Array.isArray(saved.recentTasks)) state.recentTasks = saved.recentTasks.slice(0, 20);
     }
   } catch (e) {
     log("warn", `读取 state.json 失败，忽略：${e.message}`);
@@ -177,6 +180,25 @@ function removeContextEntry(chatKey, msgId) {
   const list = state.contexts[chatKey];
   if (!Array.isArray(list)) return;
   state.contexts[chatKey] = list.filter((m) => !(m && m.msgId && m.msgId === msgId));
+}
+function recordRecent(task, status, startedAt = 0) {
+  if (!task || !task.msgId) return;
+  const list = Array.isArray(state.recentTasks) ? state.recentTasks : [];
+  list.unshift({
+    msgId: task.msgId,
+    chatKey: task.chatKey || "",
+    chatType: task.chatType === "c2c" ? "c2c" : "group",
+    target: task.target || "",
+    userName: task.userName || "",
+    userOpenid: task.userOpenid || "",
+    content: truncate(task.content || "", 300),
+    wakeReason: task.wakeReason || "",
+    enqueuedAt: task.enqueuedAt || 0,
+    startedAt: startedAt || task.startedAt || 0,
+    finishedAt: Date.now(),
+    status,
+  });
+  state.recentTasks = list.slice(0, 20);
 }
 
 // ---------- 小工具 ----------
@@ -832,6 +854,132 @@ function getWebhookCallStates() {
     );
   });
 }
+
+// ---------- 任务队列快照（供插件面板「任务队列」页签展示） ----------
+const RUNNING_CALL_STATES = new Set(["running", "in_progress", "executing", "started"]);
+const ACTIVE_CLASSIFY_TTL_MS = 800;
+let activeClassifyCache = { at: 0, promise: null };
+function shortId(id, head = 4, tail = 4) {
+  const s = String(id || "");
+  if (!s) return "";
+  if (s.length <= head + tail + 1) return s;
+  return `${s.slice(0, head)}…${s.slice(-tail)}`;
+}
+function chatIdFromKey(chatKey) {
+  return String(chatKey || "").replace(/^(?:c2c|group):/, "");
+}
+function getWebhookCallStatesCached() {
+  const now = Date.now();
+  if (activeClassifyCache.promise && now - activeClassifyCache.at < ACTIVE_CLASSIFY_TTL_MS) {
+    return activeClassifyCache.promise;
+  }
+  activeClassifyCache = { at: now, promise: getWebhookCallStates() };
+  return activeClassifyCache.promise;
+}
+function taskBaseView(task, chatKey, now) {
+  const ct = task?.chatType === "c2c" ? "c2c" : "group";
+  const target = task?.target || chatIdFromKey(chatKey);
+  return {
+    msgId: task?.msgId || "",
+    chatKey,
+    chatType: ct,
+    chatLabel: ct === "c2c" ? "私聊" : "群聊",
+    chatIdShort: shortId(target),
+    userName: task?.userName || "",
+    userOpenidShort: shortId(task?.userOpenid || ""),
+    content: truncate(task?.content || "", 300),
+    wakeReason: task?.wakeReason || "",
+    enqueuedAt: task?.enqueuedAt || 0,
+    waitedMs: Math.max(0, now - (task?.enqueuedAt || now)),
+  };
+}
+async function buildTasksSnapshot() {
+  const now = Date.now();
+  const timeoutMs = Math.max(1, Number(cfg.taskTimeoutMinutes) || 15) * 60 * 1000;
+  const activeEntries = Object.entries(state.activeTasks || {}).filter(([, a]) => a && a.task);
+  let callStates = new Map();
+  if (activeEntries.some(([, a]) => a.callId)) {
+    try {
+      callStates = await getWebhookCallStatesCached();
+    } catch {
+      /* Orca 状态暂时取不到时按等待中展示 */
+    }
+  }
+  const running = [];
+  const waiting = [];
+  for (const [chatKey, active] of activeEntries) {
+    const task = active.task || {};
+    const callState = String(callStates.get(active.callId) || active.callState || "").toLowerCase();
+    const fallbackState = String(active.status || "").toLowerCase();
+    const category = RUNNING_CALL_STATES.has(callState || fallbackState) ? "running" : "waiting";
+    const startedAt = active.startedAt || task.enqueuedAt || now;
+    const view = {
+      ...taskBaseView(task, chatKey, now),
+      state: category,
+      startedAt,
+      runMs: Math.max(0, now - startedAt),
+      timeoutAt: startedAt + timeoutMs,
+      remainingMs: Math.max(0, startedAt + timeoutMs - now),
+      callId: active.callId || "",
+      orcaState: callState || fallbackState || "queued",
+    };
+    (category === "running" ? running : waiting).push(view);
+  }
+  running.sort((a, b) => a.startedAt - b.startedAt);
+  waiting.sort((a, b) => a.startedAt - b.startedAt);
+
+  const pending = [];
+  for (const [chatKey, list] of Object.entries(state.queues || {})) {
+    if (!Array.isArray(list) || !list.length) continue;
+    const hasActive = Boolean(state.activeTasks?.[chatKey]);
+    list.forEach((task, i) => {
+      if (!task) return;
+      pending.push({
+        ...taskBaseView(task, chatKey, now),
+        state: "pending",
+        position: i + 1,
+        ahead: (hasActive ? 1 : 0) + i,
+        startedAt: 0,
+        timeoutAt: 0,
+        remainingMs: 0,
+        callId: "",
+        orcaState: "",
+      });
+    });
+  }
+  pending.sort((a, b) => (a.enqueuedAt || 0) - (b.enqueuedAt || 0));
+
+  const recent = (Array.isArray(state.recentTasks) ? state.recentTasks : []).slice(0, 20).map((r) => {
+    const ct = r.chatType === "c2c" ? "c2c" : "group";
+    const target = r.target || chatIdFromKey(r.chatKey);
+    return {
+      msgId: r.msgId || "",
+      chatKey: r.chatKey || "",
+      chatType: ct,
+      chatLabel: ct === "c2c" ? "私聊" : "群聊",
+      chatIdShort: shortId(target),
+      userName: r.userName || "",
+      content: truncate(r.content || "", 300),
+      status: r.status || "",
+      enqueuedAt: r.enqueuedAt || 0,
+      startedAt: r.startedAt || 0,
+      finishedAt: r.finishedAt || 0,
+    };
+  });
+
+  return {
+    generatedAt: now,
+    timeoutMinutes: Math.round(timeoutMs / 60000),
+    counts: {
+      running: running.length,
+      waiting: waiting.length,
+      pending: pending.length,
+      total: running.length + waiting.length + pending.length,
+    },
+    tasks: { running, waiting, pending },
+    recent,
+  };
+}
 function previewText(text, max = 28) {
   return truncate(String(text || "").replace(/\s+/g, " ").trim(), max);
 }
@@ -909,6 +1057,7 @@ async function handleQueueCommand(cmd, info) {
     else delete state.queues[chatKey];
     removeContextEntry(chatKey, removed.msgId);
     delete state.pending[removed.msgId];
+    recordRecent(removed, "cancelled");
     pruneState();
     saveState();
     log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
@@ -1104,6 +1253,7 @@ async function finishTask(chatKey, status) {
   const task = active.task || { msgId: "", chatKey, chatType: "group", target: "", userName: "" };
   clearTaskPoll(chatKey);
   delete state.activeTasks[chatKey];
+  if (active.task) recordRecent(task, status, active.startedAt || 0);
   if (status === "completed") {
     log("info", `排队任务完成：msg_id=${task.msgId} chat_key=${chatKey}`);
     if (!task.replied) {
@@ -1500,6 +1650,12 @@ const server = http.createServer(async (req, res) => {
       send(200, { ok: true });
       setTimeout(() => process.exit(0), 100);
       return;
+    }
+    if (req.method === "GET" && urlPath === "/tasks") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      const snapshot = await buildTasksSnapshot();
+      return send(200, { ok: true, ...snapshot });
     }
     if (req.method !== "POST" || (urlPath !== "/reply" && urlPath !== "/send")) {
       return send(404, { ok: false, error: "not found" });

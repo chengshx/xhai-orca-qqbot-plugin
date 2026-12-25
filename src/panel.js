@@ -16,17 +16,79 @@ const CONFIG_INPUT_IDS = [
   "orcaCliPath",
 ];
 
+const TAB_IDS = ["overview", "config", "queue", "logs"];
+const TAB_STORAGE_KEY = "xhai-qqbot-active-tab";
+const QUEUE_POLL_MS = 2000;
+
+const CATEGORY_META = {
+  running: { title: "执行中", badge: "success", dot: "running" },
+  waiting: { title: "等待中", badge: "warning", dot: "waiting" },
+  pending: { title: "待处理", badge: "primary", dot: "pending" },
+};
+
+const RECENT_STATUS_META = {
+  completed: { label: "已完成", badge: "success" },
+  failed: { label: "失败", badge: "danger" },
+  timeout: { label: "超时", badge: "warning" },
+  ignored: { label: "已忽略", badge: "neutral" },
+  cancelled: { label: "已取消", badge: "neutral" },
+  missed: { label: "未响应", badge: "danger" },
+  refused: { label: "被拒绝", badge: "danger" },
+  unverifiable: { label: "未确认", badge: "warning" },
+  unavailable: { label: "不可用", badge: "danger" },
+};
+
 let busy = false;
 let toastTimer = null;
 let currentStatus = null;
+let activeTab = "overview";
+let tasksBusy = false;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function shortText(value, head = 4, tail = 4) {
+  const s = String(value || "");
+  if (!s) return "—";
+  if (s.length <= head + tail + 1) return s;
+  return `${s.slice(0, head)}…${s.slice(-tail)}`;
+}
+
+function fmtClock(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "—";
+  try {
+    return new Date(n).toLocaleTimeString("zh-CN", {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "—";
+  }
+}
+
+function fmtDuration(ms) {
+  let s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${s % 60} 秒`;
+  const h = Math.floor(m / 60);
+  return `${h} 小时 ${m % 60} 分`;
+}
 
 function showToast(message, kind = "info", ms = 5000) {
-  const el = $("toast");
-  el.textContent = message;
-  el.className = `toast ${kind}`;
+  const node = $("toast");
+  node.textContent = message;
+  node.className = `toast ${kind}`;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    el.className = "toast hidden";
+    node.className = "toast hidden";
   }, ms);
 }
 
@@ -53,13 +115,13 @@ async function withBusy(fn) {
 }
 
 function val(id) {
-  const el = $(id);
-  return el ? el.value : "";
+  const node = $(id);
+  return node ? node.value : "";
 }
 
 function setVal(id, value) {
-  const el = $(id);
-  if (el) el.value = value ?? "";
+  const node = $(id);
+  if (node) node.value = value ?? "";
 }
 
 function fillForm(cfg) {
@@ -129,7 +191,7 @@ function applyStatus(res, { quiet = false } = {}) {
     statusItem("桥接进程", st.running ? "运行中" : "未运行"),
     statusItem("QQ 网关", st.wsConnected ? "已连接" : "未连接"),
     statusItem("QQ 机器人", st.botUsername || "—"),
-    statusItem("任务队列", `进行中 ${st.queuesActive ?? 0} · 排队 ${st.queuesWaiting ?? 0}`),
+    statusItem("任务队列", `执行/等待 ${st.queuesActive ?? 0} · 待处理 ${st.queuesWaiting ?? 0}`),
     statusItem("QQ 消息自动化", cfg.automationId ? `已创建 (${String(cfg.automationId).slice(0, 8)}…)` : "未创建"),
     statusItem("配置完整度", st.missing && st.missing.length ? `还缺 ${st.missing.length} 项` : "已完整"),
     statusItem("Orca CLI", st.orcaExe ? "已检测到" : "未找到"),
@@ -177,6 +239,188 @@ async function refreshLogs() {
   }
 }
 
+function renderTaskCard(task, category) {
+  const meta = CATEGORY_META[category] || CATEGORY_META.pending;
+  const now = Date.now();
+  const card = el("article", `task-card ${category}`);
+
+  const head = el("div", "task-head");
+  const chatType = task.chatType === "c2c" ? "c2c" : "group";
+  head.append(el("span", `chat-tag ${chatType}`, task.chatLabel || (chatType === "c2c" ? "私聊" : "群聊")));
+  const displayName = task.userName || (task.userOpenidShort ? `用户 ${task.userOpenidShort}` : "未知用户");
+  head.append(el("span", "task-user", displayName));
+  head.append(el("span", `badge ${meta.badge}`, meta.title));
+  card.append(head);
+
+  const content = el("div", "task-content", task.content || "（无文本内容）");
+  content.title = task.content || "";
+  card.append(content);
+
+  const metaRow = el("div", "task-meta");
+  const enqueuedAt = task.enqueuedAt || task.startedAt || now;
+  metaRow.append(el("span", "", `已等 ${fmtDuration(now - enqueuedAt)}`));
+  if (category === "pending") {
+    metaRow.append(el("span", "", `排队第 ${task.position ?? "?"} 位`));
+    metaRow.append(el("span", "", task.ahead > 0 ? `前面还有 ${task.ahead} 条` : "马上轮到"));
+  } else {
+    const startedAt = task.startedAt || now;
+    metaRow.append(el("span", category === "running" ? "ok" : "", `${category === "running" ? "已执行" : "已交给 Orca"} ${fmtDuration(now - startedAt)}`));
+    if (task.timeoutAt) {
+      const remain = task.timeoutAt - now;
+      metaRow.append(el("span", remain <= 0 ? "warn" : "", remain > 0 ? `超时倒计时 ${fmtDuration(remain)}` : "即将超时"));
+    }
+  }
+  card.append(metaRow);
+
+  const idRow = el("div", "task-id", `会话 ${task.chatIdShort || "—"} · 消息 ${shortText(task.msgId, 4, 4)}`);
+  if (task.orcaState) idRow.title = `Orca 状态：${task.orcaState}`;
+  card.append(idRow);
+  return card;
+}
+
+function renderRecentRow(record) {
+  const meta = RECENT_STATUS_META[record.status] || { label: record.status || "未知", badge: "neutral" };
+  const row = el("div", "recent-row");
+  const head = el("div", "recent-head");
+  head.append(el("span", `badge ${meta.badge}`, meta.label));
+  const chatType = record.chatType === "c2c" ? "c2c" : "group";
+  head.append(el("span", `chat-tag ${chatType}`, record.chatLabel || (chatType === "c2c" ? "私聊" : "群聊")));
+  head.append(el("span", "task-user", record.userName || "未知用户"));
+  head.append(el("span", "time", fmtClock(record.finishedAt)));
+  row.append(head);
+  const content = el("div", "recent-content", record.content || "（无文本内容）");
+  content.title = record.content || "";
+  row.append(content);
+  return row;
+}
+
+function renderTasks(res) {
+  const available = res.available !== false;
+  const tasks = res.tasks || {};
+  const running = Array.isArray(tasks.running) ? tasks.running : [];
+  const waiting = Array.isArray(tasks.waiting) ? tasks.waiting : [];
+  const pending = Array.isArray(tasks.pending) ? tasks.pending : [];
+  const counts = res.counts || {};
+  const countRunning = Number.isFinite(counts.running) ? counts.running : running.length;
+  const countWaiting = Number.isFinite(counts.waiting) ? counts.waiting : waiting.length;
+  const countPending = Number.isFinite(counts.pending) ? counts.pending : pending.length;
+  const total = countRunning + countWaiting + countPending;
+
+  $("qCountRunning").textContent = String(countRunning);
+  $("qCountWaiting").textContent = String(countWaiting);
+  $("qCountPending").textContent = String(countPending);
+
+  const hint = $("queueHint");
+  if (!available) {
+    hint.classList.remove("hidden");
+    hint.className = "hint warn";
+    hint.textContent = res.reason || "暂时无法读取任务队列";
+  } else {
+    hint.classList.add("hidden");
+  }
+
+  const empty = $("queueEmpty");
+  empty.classList.toggle("hidden", !(available && total === 0));
+
+  const sections = $("queueSections");
+  sections.replaceChildren();
+  if (available) {
+    const groups = [
+      { key: "running", items: running },
+      { key: "waiting", items: waiting },
+      { key: "pending", items: pending },
+    ];
+    for (const group of groups) {
+      if (!group.items.length) continue;
+      const meta = CATEGORY_META[group.key];
+      const section = el("div", "queue-section");
+      section.dataset.section = group.key;
+      const head = el("div", "queue-section-head");
+      head.append(el("span", `dot ${meta.dot}`), el("strong", "", meta.title), el("span", "count", String(group.items.length)));
+      section.append(head);
+      const list = el("div", "task-list");
+      for (const task of group.items) list.append(renderTaskCard(task, group.key));
+      section.append(list);
+      sections.append(section);
+    }
+  }
+
+  const updated = $("queueUpdatedAt");
+  if (available && res.generatedAt) {
+    updated.textContent = `更新于 ${fmtClock(res.generatedAt)} · 每 2 秒自动刷新`;
+  } else {
+    updated.textContent = "每 2 秒自动刷新";
+  }
+
+  const recent = Array.isArray(res.recent) ? res.recent : [];
+  $("recentCount").textContent = String(recent.length);
+  const recentList = $("recentList");
+  recentList.replaceChildren();
+  if (!recent.length) {
+    recentList.append(el("div", "recent-empty", "还没有完成的任务记录"));
+  } else {
+    for (const record of recent) recentList.append(renderRecentRow(record));
+  }
+}
+
+async function refreshTasks({ quiet = false } = {}) {
+  if (tasksBusy) return null;
+  tasksBusy = true;
+  try {
+    const res = await req("xhai.tasks.list", {});
+    if (!res || res.ok === false) {
+      if (!quiet) showToast(res?.error || "读取任务队列失败", "error", 7000);
+      return res;
+    }
+    renderTasks(res);
+    return res;
+  } finally {
+    tasksBusy = false;
+  }
+}
+
+function setActiveTab(tab, { persist = true } = {}) {
+  if (!TAB_IDS.includes(tab)) tab = "overview";
+  activeTab = tab;
+  document.querySelectorAll(".tab").forEach((btn) => {
+    const on = btn.dataset.tab === tab;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+    btn.tabIndex = on ? 0 : -1;
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.dataset.panel !== tab);
+  });
+  if (persist) {
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, tab);
+    } catch {
+      /* 忽略存储失败 */
+    }
+  }
+  if (tab === "queue") void refreshTasks({ quiet: true });
+  if (tab === "logs") void refreshLogs();
+}
+
+function wireTabs() {
+  const buttons = Array.from(document.querySelectorAll(".tab"));
+  buttons.forEach((btn, index) => {
+    btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      let next = -1;
+      if (event.key === "ArrowRight") next = (index + 1) % buttons.length;
+      else if (event.key === "ArrowLeft") next = (index - 1 + buttons.length) % buttons.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = buttons.length - 1;
+      if (next >= 0) {
+        event.preventDefault();
+        buttons[next].focus();
+        setActiveTab(buttons[next].dataset.tab);
+      }
+    });
+  });
+}
+
 async function saveConfig({ silent = false } = {}) {
   const res = await req("xhai.config.save", collectForm());
   if (res.ok) {
@@ -185,6 +429,7 @@ async function saveConfig({ silent = false } = {}) {
     $("webhookUrl").value = "";
     applyStatus(res, { quiet: true });
     await refreshLogs();
+    if (activeTab === "queue") void refreshTasks({ quiet: true });
     if (!silent) {
       showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "配置已保存", res.warning ? "info" : "ok", 7000);
     }
@@ -195,33 +440,49 @@ async function saveConfig({ silent = false } = {}) {
 }
 
 function wire(id, handler) {
-  const el = $(id);
-  if (el) el.addEventListener("click", () => void withBusy(handler));
+  const node = $(id);
+  if (node) node.addEventListener("click", () => void withBusy(handler));
 }
 
 async function init() {
+  wireTabs();
+  try {
+    const savedTab = localStorage.getItem(TAB_STORAGE_KEY);
+    if (savedTab && TAB_IDS.includes(savedTab)) activeTab = savedTab;
+  } catch {
+    /* 忽略读取失败 */
+  }
+
   wire("refreshBtn", async () => {
     await refreshStatus();
     await refreshLogs();
+    if (activeTab === "queue") await refreshTasks({ quiet: true });
     showToast("已刷新", "info", 2000);
+  });
+  wire("refreshTasksBtn", async () => {
+    const res = await refreshTasks();
+    if (res && res.ok !== false) showToast("任务队列已刷新", "info", 1500);
   });
   wire("startBtn", async () => {
     const res = await req("xhai.bridge.start", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已启动", "ok");
     await refreshLogs();
+    if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
   wire("stopBtn", async () => {
     const res = await req("xhai.bridge.stop", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已停止", "info");
     await refreshLogs();
+    if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
   wire("restartBtn", async () => {
     const res = await req("xhai.bridge.restart", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已重启", "ok");
     await refreshLogs();
+    if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
   wire("saveBasicsBtn", () => saveConfig());
   wire("saveWhitelistBtn", () => saveConfig());
@@ -309,12 +570,18 @@ async function init() {
   const res = await refreshStatus();
   if (res && res.config) fillForm(res.config);
   await refreshLogs();
+  setActiveTab(activeTab, { persist: false });
 
   setInterval(async () => {
     if (document.hidden) return;
     const st = await req("xhai.status", {});
     applyStatus(st, { quiet: true });
   }, 4000);
+
+  setInterval(() => {
+    if (document.hidden || activeTab !== "queue" || busy) return;
+    void refreshTasks({ quiet: true });
+  }, QUEUE_POLL_MS);
 }
 
 void init();

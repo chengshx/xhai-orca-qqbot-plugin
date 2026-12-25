@@ -18,145 +18,198 @@
 
       <div id="toast" class="toast hidden" role="status"></div>
 
-      <section class="card" id="statusCard">
-        <div class="row space">
-          <strong>连接状态</strong>
-          <button class="btn ghost sm" id="refreshBtn">刷新</button>
-        </div>
-        <div class="status-grid" id="statusGrid">
-          <div class="muted">读取状态中…</div>
-        </div>
-        <div id="missingHint" class="hint warn hidden"></div>
-        <div class="btn-row">
-          <button class="btn primary sm" id="startBtn">启动</button>
-          <button class="btn sm" id="restartBtn">重启</button>
-          <button class="btn sm" id="stopBtn">停止</button>
-        </div>
-      </section>
+      <nav class="tabs" role="tablist" aria-label="Xhai QQBot 功能页签">
+        <button class="tab active" id="tabOverview" role="tab" aria-selected="true" aria-controls="panelOverview" data-tab="overview">概览</button>
+        <button class="tab" id="tabConfig" role="tab" aria-selected="false" aria-controls="panelConfig" data-tab="config">配置</button>
+        <button class="tab" id="tabQueue" role="tab" aria-selected="false" aria-controls="panelQueue" data-tab="queue">任务队列</button>
+        <button class="tab" id="tabLogs" role="tab" aria-selected="false" aria-controls="panelLogs" data-tab="logs">日志</button>
+      </nav>
 
-      <details class="card guide" open>
-        <summary>快速开始（4 步）</summary>
-        <ol class="steps">
-          <li>
-            在 <button class="linklike" id="openQqBtn">QQ 开放平台</button> 创建机器人，拿到 AppID / AppSecret；事件接收方式选
-            <b>WebSocket</b>。需要群关键词唤醒时，在测试群把「机器人可获取的群聊消息范围」设为「获取群内全部消息」。文档见
-            <button class="linklike" id="openDocsBtn">QQ 机器人文档</button>。
-          </li>
-          <li>填好下面「机器人信息」并点 <b>保存配置</b>。</li>
-          <li>
-            点 <b>创建 / 更新 QQ 消息自动化</b>，然后在 Orca 里打开「QQ 消息」自动化卡片，点 <b>Copy URL</b>，粘贴到
-            「Webhook URL」，再点保存配置。
-          </li>
-          <li>
-            连接器会自动启动。在 QQ 私聊机器人或在群里 @它 发消息；被白名单拦截时，日志会显示
-            <code>chat_key=c2c:…</code> 或 <code>chat_key=group:…</code>，把冒号后的 ID 复制到下面白名单即可。
-          </li>
-        </ol>
-      </details>
-
-      <section class="card">
-        <h2>机器人信息</h2>
-        <label>
-          目标 Orca 机器人
-          <div class="row">
-            <input id="botName" list="botList" placeholder="例如：程少的小助理" autocomplete="off" />
-            <button class="btn sm" id="loadBotsBtn">读取列表</button>
+      <!-- 概览 -->
+      <section class="tab-panel" id="panelOverview" role="tabpanel" aria-labelledby="tabOverview" data-panel="overview">
+        <section class="card" id="statusCard">
+          <div class="row space">
+            <strong>连接状态</strong>
+            <button class="btn ghost sm" id="refreshBtn">刷新</button>
           </div>
-          <datalist id="botList"></datalist>
-        </label>
-        <label>
-          AppID
-          <input id="appId" placeholder="QQ 开放平台 AppID" autocomplete="off" />
-        </label>
-        <label>
-          AppSecret
-          <input id="appSecret" type="password" placeholder="请填写 AppSecret" autocomplete="off" />
-        </label>
-        <label>
-          Webhook URL
-          <input id="webhookUrl" type="password" placeholder="粘贴「QQ 消息」自动化卡片 Copy URL" autocomplete="off" />
-        </label>
-        <div class="btn-row wrap">
-          <button class="btn primary sm" id="saveBasicsBtn">保存配置</button>
-          <button class="btn sm" id="testWebhookBtn">测试 Webhook</button>
-        </div>
-        <div class="btn-row">
-          <button class="btn sm" id="createAutomationBtn">创建 / 更新 QQ 消息自动化</button>
-        </div>
-        <div id="automationHint" class="hint hidden"></div>
+          <div class="status-grid" id="statusGrid">
+            <div class="muted">读取状态中…</div>
+          </div>
+          <div id="missingHint" class="hint warn hidden"></div>
+          <div class="btn-row">
+            <button class="btn primary sm" id="startBtn">启动</button>
+            <button class="btn sm" id="restartBtn">重启</button>
+            <button class="btn sm" id="stopBtn">停止</button>
+          </div>
+        </section>
+
+        <details class="card guide" open>
+          <summary>快速开始（4 步）</summary>
+          <ol class="steps">
+            <li>
+              在 <button class="linklike" id="openQqBtn">QQ 开放平台</button> 创建机器人，拿到 AppID / AppSecret；事件接收方式选
+              <b>WebSocket</b>。需要群关键词唤醒时，在测试群把「机器人可获取的群聊消息范围」设为「获取群内全部消息」。文档见
+              <button class="linklike" id="openDocsBtn">QQ 机器人文档</button>。
+            </li>
+            <li>到「配置」页填好「机器人信息」并点 <b>保存配置</b>。</li>
+            <li>
+              点 <b>创建 / 更新 QQ 消息自动化</b>，然后在 Orca 里打开「QQ 消息」自动化卡片，点 <b>Copy URL</b>，粘贴到
+              「Webhook URL」，再点保存配置。
+            </li>
+            <li>
+              连接器会自动启动。在 QQ 私聊机器人或在群里 @它 发消息；被白名单拦截时，「日志」页会显示
+              <code>chat_key=c2c:…</code> 或 <code>chat_key=group:…</code>，把冒号后的 ID 复制到「配置」页白名单即可。
+            </li>
+          </ol>
+        </details>
       </section>
 
-      <section class="card">
-        <h2>白名单与唤醒</h2>
-        <label>
-          允许的私聊 user_openid（每行或逗号一个；留空则私聊消息全部拦截）
-          <textarea id="allowedC2C" rows="2" placeholder="例如：2574F32A70606E1560F5C0F30C167B63"></textarea>
-        </label>
-        <label>
-          允许的群 group_openid（每行或逗号一个）
-          <textarea id="allowedGroups" rows="2" placeholder="例如：3A86484326BD45E5575A7BE915029185"></textarea>
-        </label>
-        <label>
-          唤醒词（逗号分隔，不区分大小写）
-          <input id="wakeKeywords" placeholder="小助理,程少的小助理" autocomplete="off" />
-        </label>
-        <label>
-          续聊窗口（分钟，0 = 关闭续聊）
-          <input id="wakeWindowMinutes" type="number" min="0" max="1440" />
-        </label>
-        <div class="btn-row">
-          <button class="btn primary sm" id="saveWhitelistBtn">保存配置</button>
-        </div>
-      </section>
-
-      <details class="card">
-        <summary>高级设置</summary>
-        <div class="form">
+      <!-- 配置 -->
+      <section class="tab-panel hidden" id="panelConfig" role="tabpanel" aria-labelledby="tabConfig" data-panel="config">
+        <section class="card">
+          <h2>机器人信息</h2>
           <label>
-            本地回复端口
-            <input id="replyPort" type="number" min="1024" max="65535" />
-          </label>
-          <div class="grid2">
-            <label>
-              上下文条数
-              <input id="maxContextMessages" type="number" min="0" max="40" />
-            </label>
-            <label>
-              单条最大字数
-              <input id="maxReplyChars" type="number" min="200" max="2000" />
-            </label>
-            <label>
-              任务超时（分）
-              <input id="taskTimeoutMinutes" type="number" min="1" max="180" />
-            </label>
-            <label>
-              队列上限
-              <input id="maxQueueLength" type="number" min="1" max="100" />
-            </label>
-          </div>
-          <label class="check">
-            <input id="autoStart" type="checkbox" />
-            Orca 启动后自动启动连接器
+            目标 Orca 机器人
+            <div class="row">
+              <input id="botName" list="botList" placeholder="例如：程少的小助理" autocomplete="off" />
+              <button class="btn sm" id="loadBotsBtn">读取列表</button>
+            </div>
+            <datalist id="botList"></datalist>
           </label>
           <label>
-            Orca CLI 路径（留空自动检测）
-            <input id="orcaCliPath" placeholder="例如 D:\\Orca\\resources\\bin\\orca.exe" autocomplete="off" />
+            AppID
+            <input id="appId" placeholder="QQ 开放平台 AppID" autocomplete="off" />
+          </label>
+          <label>
+            AppSecret
+            <input id="appSecret" type="password" placeholder="请填写 AppSecret" autocomplete="off" />
+          </label>
+          <label>
+            Webhook URL
+            <input id="webhookUrl" type="password" placeholder="粘贴「QQ 消息」自动化卡片 Copy URL" autocomplete="off" />
+          </label>
+          <div class="btn-row wrap">
+            <button class="btn primary sm" id="saveBasicsBtn">保存配置</button>
+            <button class="btn sm" id="testWebhookBtn">测试 Webhook</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn sm" id="createAutomationBtn">创建 / 更新 QQ 消息自动化</button>
+          </div>
+          <div id="automationHint" class="hint hidden"></div>
+        </section>
+
+        <section class="card">
+          <h2>白名单与唤醒</h2>
+          <label>
+            允许的私聊 user_openid（每行或逗号一个；留空则私聊消息全部拦截）
+            <textarea id="allowedC2C" rows="2" placeholder="例如：2574F32A70606E1560F5C0F30C167B63"></textarea>
+          </label>
+          <label>
+            允许的群 group_openid（每行或逗号一个）
+            <textarea id="allowedGroups" rows="2" placeholder="例如：3A86484326BD45E5575A7BE915029185"></textarea>
+          </label>
+          <label>
+            唤醒词（逗号分隔，不区分大小写）
+            <input id="wakeKeywords" placeholder="小助理,程少的小助理" autocomplete="off" />
+          </label>
+          <label>
+            续聊窗口（分钟，0 = 关闭续聊）
+            <input id="wakeWindowMinutes" type="number" min="0" max="1440" />
           </label>
           <div class="btn-row">
-            <button class="btn sm" id="saveAdvancedBtn">保存配置</button>
+            <button class="btn primary sm" id="saveWhitelistBtn">保存配置</button>
           </div>
-        </div>
-      </details>
+        </section>
 
-      <section class="card">
-        <div class="row space">
-          <h2>日志</h2>
-          <button class="btn ghost sm" id="refreshLogsBtn">刷新</button>
-        </div>
-        <pre id="logBox" class="logs">（点击「刷新」读取日志）</pre>
+        <details class="card">
+          <summary>高级设置</summary>
+          <div class="form">
+            <label>
+              本地回复端口
+              <input id="replyPort" type="number" min="1024" max="65535" />
+            </label>
+            <div class="grid2">
+              <label>
+                上下文条数
+                <input id="maxContextMessages" type="number" min="0" max="40" />
+              </label>
+              <label>
+                单条最大字数
+                <input id="maxReplyChars" type="number" min="200" max="2000" />
+              </label>
+              <label>
+                任务超时（分）
+                <input id="taskTimeoutMinutes" type="number" min="1" max="180" />
+              </label>
+              <label>
+                队列上限
+                <input id="maxQueueLength" type="number" min="1" max="100" />
+              </label>
+            </div>
+            <label class="check">
+              <input id="autoStart" type="checkbox" />
+              Orca 启动后自动启动连接器
+            </label>
+            <label>
+              Orca CLI 路径（留空自动检测）
+              <input id="orcaCliPath" placeholder="例如 D:\\Orca\\resources\\bin\\orca.exe" autocomplete="off" />
+            </label>
+            <div class="btn-row">
+              <button class="btn sm" id="saveAdvancedBtn">保存配置</button>
+            </div>
+          </div>
+        </details>
       </section>
 
-      <footer class="foot">作者 程少 (xhai) · Xhai QQBot v0.1.0</footer>
+      <!-- 任务队列 -->
+      <section class="tab-panel hidden" id="panelQueue" role="tabpanel" aria-labelledby="tabQueue" data-panel="queue">
+        <section class="card">
+          <div class="row space">
+            <div>
+              <h2>任务队列</h2>
+              <div class="muted small" id="queueUpdatedAt">每 2 秒自动刷新</div>
+            </div>
+            <button class="btn ghost sm" id="refreshTasksBtn">刷新</button>
+          </div>
+          <div class="queue-summary" id="queueSummary">
+            <div class="q-stat running">
+              <span class="q-num" id="qCountRunning">0</span>
+              <span class="q-label">执行中</span>
+            </div>
+            <div class="q-stat waiting">
+              <span class="q-num" id="qCountWaiting">0</span>
+              <span class="q-label">等待中</span>
+            </div>
+            <div class="q-stat pending">
+              <span class="q-num" id="qCountPending">0</span>
+              <span class="q-label">待处理</span>
+            </div>
+          </div>
+          <div id="queueHint" class="hint hidden"></div>
+          <div class="muted small queue-legend">执行中 = Orca 正在处理；等待中 = 已交给 Orca、等它开始；待处理 = 在连接器里排队等前面的任务完成。</div>
+        </section>
+
+        <div id="queueEmpty" class="card queue-empty hidden">当前没有任务，队列是空的～</div>
+        <div id="queueSections" class="queue-sections"></div>
+
+        <details class="card" id="recentCard">
+          <summary>最近完成 <span class="muted" id="recentCount">0</span></summary>
+          <div id="recentList" class="recent-list"></div>
+        </details>
+      </section>
+
+      <!-- 日志 -->
+      <section class="tab-panel hidden" id="panelLogs" role="tabpanel" aria-labelledby="tabLogs" data-panel="logs">
+        <section class="card">
+          <div class="row space">
+            <h2>日志</h2>
+            <button class="btn ghost sm" id="refreshLogsBtn">刷新</button>
+          </div>
+          <pre id="logBox" class="logs">（点击「刷新」读取日志）</pre>
+        </section>
+      </section>
+
+      <footer class="foot">作者 程少 (xhai) · Xhai QQBot v0.2.0</footer>
     </div>
     <script type="module" src="./panel.js"></script>
   </body>

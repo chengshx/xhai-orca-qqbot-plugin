@@ -566,6 +566,43 @@ function logsPayload() {
   };
 }
 
+function emptyTasksPayload(reason) {
+  return {
+    ok: true,
+    available: false,
+    reason: reason || "",
+    generatedAt: Date.now(),
+    timeoutMinutes: 15,
+    counts: { running: 0, waiting: 0, pending: 0, total: 0 },
+    tasks: { running: [], waiting: [], pending: [] },
+    recent: [],
+  };
+}
+
+async function handleTasksList() {
+  const { config, secrets } = await readBundle();
+  if (!isConfigured(config, secrets)) {
+    return emptyTasksPayload("请先在「配置」页完成机器人信息与白名单设置");
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.replyPort}/tasks`, {
+      headers: { Authorization: `Bearer ${secrets.replyToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (res.status === 401) {
+      return emptyTasksPayload("连接器令牌不一致，请在「概览」页点击重启连接器");
+    }
+    if (!res.ok) return emptyTasksPayload(`读取任务队列失败（HTTP ${res.status}）`);
+    const data = await res.json();
+    if (!data || !data.ok) return emptyTasksPayload(data?.error || "读取任务队列失败");
+    return { ok: true, available: true, reason: "", ...data };
+  } catch {
+    return emptyTasksPayload(
+      bridgeChild ? "连接器正在启动或暂时无法连接，请稍后重试" : "连接器未运行，启动后这里会显示任务队列",
+    );
+  }
+}
+
 // ---------- 面板请求处理 ----------
 function asString(v, fallback = "") {
   return typeof v === "string" ? v : fallback;
@@ -758,6 +795,7 @@ export default async function activate(orca) {
   orca.panels.handle("xhai.bridge.stop", wrap(handleBridgeStop));
   orca.panels.handle("xhai.bridge.restart", wrap(handleBridgeRestart));
   orca.panels.handle("xhai.logs.get", wrap(async () => logsPayload()));
+  orca.panels.handle("xhai.tasks.list", wrap(handleTasksList));
 
   const { config, secrets } = await readBundle();
   // 确保 reply.mjs 与配置已写入数据目录
