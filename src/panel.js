@@ -125,12 +125,48 @@ function setVal(id, value) {
   if (node) node.value = value ?? "";
 }
 
+let knownBots = [];
+
+function syncBotOptions(selected) {
+  const sel = $("botName");
+  if (!sel) return;
+  const names = [];
+  for (const bot of knownBots) {
+    if (bot && bot.name && !names.includes(bot.name)) names.push(bot.name);
+  }
+  const wanted = String(selected ?? sel.value ?? "").trim();
+  if (wanted && !names.includes(wanted)) names.unshift(wanted);
+  sel.replaceChildren();
+  if (!names.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "（点「刷新列表」读取 Orca 机器人）";
+    sel.appendChild(opt);
+    return;
+  }
+  if (!wanted) {
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "请选择 Orca 机器人";
+    sel.appendChild(placeholder);
+  }
+  for (const name of names) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  if (wanted) sel.value = wanted;
+}
+
 function fillForm(cfg) {
   if (!cfg) return;
   for (const id of CONFIG_INPUT_IDS) {
+    if (id === "botName") continue;
     if (Object.prototype.hasOwnProperty.call(cfg, id)) setVal(id, cfg[id]);
   }
   $("autoStart").checked = cfg.autoStart !== false;
+  syncBotOptions(cfg.botName ?? "");
 }
 
 function collectForm() {
@@ -238,6 +274,21 @@ async function refreshLogs() {
     box.textContent = lines.length ? lines.join("\n") : "（暂无日志）";
     box.scrollTop = box.scrollHeight;
   }
+}
+
+async function loadBots({ quiet = false } = {}) {
+  const res = await req("xhai.bots.list", {});
+  if (!res || res.ok === false) {
+    if (!quiet) showToast(res?.error || "读取机器人列表失败", "error", 7000);
+    if (!knownBots.length) syncBotOptions(val("botName"));
+    return res;
+  }
+  knownBots = (res.bots || []).filter((b) => b && b.name).map((b) => ({ name: b.name, agent: b.agent || "" }));
+  let selected = val("botName") || (currentStatus?.config?.botName || "");
+  if (!selected && knownBots.length === 1) selected = knownBots[0].name;
+  syncBotOptions(selected);
+  if (!quiet) showToast(`读取到 ${knownBots.length} 个 Orca 机器人`, "ok", 3000);
+  return res;
 }
 
 function renderTaskCard(task, category) {
@@ -577,26 +628,12 @@ async function init() {
   wire("saveAdvancedBtn", () => saveConfig());
 
   wire("loadBotsBtn", async () => {
-    const res = await req("xhai.bots.list", {});
-    if (!res.ok) {
-      showToast(res.error || "读取机器人列表失败", "error", 7000);
-      return;
-    }
-    const dl = $("botList");
-    dl.replaceChildren();
-    for (const bot of res.bots || []) {
-      const opt = document.createElement("option");
-      opt.value = bot.name;
-      opt.label = bot.agent ? `${bot.name}（${bot.agent}）` : bot.name;
-      dl.appendChild(opt);
-    }
-    if (!val("botName") && res.bots && res.bots.length === 1) setVal("botName", res.bots[0].name);
-    showToast(`读取到 ${res.bots ? res.bots.length : 0} 个 Orca 机器人`, "ok", 3000);
+    await loadBots();
   });
 
   wire("createAutomationBtn", async () => {
     if (!val("botName").trim()) {
-      showToast("请先填写目标 Orca 机器人名称", "error");
+      showToast("请先选择目标 Orca 机器人", "error");
       return;
     }
     const saved = await saveConfig({ silent: true });
@@ -661,6 +698,7 @@ async function init() {
 
   const res = await refreshStatus();
   if (res && res.config) fillForm(res.config);
+  void loadBots({ quiet: true });
   await refreshLogs();
   setActiveTab(activeTab, { persist: false });
 

@@ -4,7 +4,7 @@
 
 - 插件 ID：`xhai-qqbot`
 - 作者：程少 (xhai)
-- 版本：v0.3.1（第一版仅支持 Windows）
+- 版本：v0.3.2（第一版仅支持 Windows）
 - 适用：Orca 桌面客户端 `>= 1.4.248`
 
 > 本插件为个人开源作品，非腾讯官方产品。使用前需要在 [QQ 开放平台](https://q.qq.com/) 注册并创建机器人。
@@ -53,7 +53,7 @@ orca plugin install chengshx/xhai-orca-qqbot-plugin --approve ap1-...
 ## 快速开始（4 步）
 
 1. **准备机器人**：在 QQ 开放平台创建机器人，拿到 AppID / AppSecret；按需设置 WebSocket 与群消息范围。
-2. **填写机器人信息**：打开面板「配置」页，在「机器人信息」里填写「目标 Orca 机器人」（要由哪个 Orca 机器人处理 QQ 消息，可点「读取列表」选择）、AppID、AppSecret，点 **保存配置**。
+2. **填写机器人信息**：打开面板「配置」页，在「机器人信息」里选择「目标 Orca 机器人」（下拉框会自动读取 Orca 机器人列表，可点右侧「刷新列表」更新）、填写 AppID、AppSecret，点 **保存配置**。
 3. **创建自动化并复制 Webhook URL**：
    - 点 **创建 / 更新 QQ 消息自动化**，插件会在 Orca 中创建（或更新）名为「QQ 消息」的自动化。
    - 打开 Orca 的自动化列表，找到「QQ 消息」卡片，点 **Copy URL**。

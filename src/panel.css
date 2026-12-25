@@ -151,6 +151,11 @@ textarea {
   justify-content: space-between;
 }
 
+.row select {
+  flex: 1;
+  min-width: 0;
+}
+
 .btn-row {
   display: flex;
   gap: 6px;

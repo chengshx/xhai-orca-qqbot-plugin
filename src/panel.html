@@ -12,7 +12,7 @@
         <div class="title-row">
           <div class="title-block">
             <h1>Xhai QQBot</h1>
-            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.3.1</div>
+            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.3.2</div>
           </div>
           <span id="statusBadge" class="badge neutral">加载中…</span>
         </div>
@@ -75,10 +75,9 @@
           <label>
             目标 Orca 机器人
             <div class="row">
-              <input id="botName" list="botList" placeholder="例如：程少的小助理" autocomplete="off" />
-              <button class="btn sm" id="loadBotsBtn">读取列表</button>
+              <select id="botName" aria-label="目标 Orca 机器人"></select>
+              <button class="btn sm" id="loadBotsBtn">刷新列表</button>
             </div>
-            <datalist id="botList"></datalist>
           </label>
           <label>
             AppID
