@@ -29,7 +29,7 @@ const ADVANCED_DEFAULTS = {
 const TAB_IDS = ["overview", "config", "personalize", "queue", "logs"];
 const TAB_STORAGE_KEY = "xhai-qqbot-active-tab";
 const QUEUE_POLL_MS = 2000;
-const TOAST_DURATION_MS = 1000;
+const TOAST_DURATION_MS = 2000;
 
 const CATEGORY_META = {
   running: { title: "执行中", badge: "success", dot: "running" },
