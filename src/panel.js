@@ -26,7 +26,7 @@ const ADVANCED_DEFAULTS = {
   orcaCliPath: "",
 };
 
-const TAB_IDS = ["overview", "config", "queue", "logs"];
+const TAB_IDS = ["overview", "config", "personalize", "queue", "logs"];
 const TAB_STORAGE_KEY = "xhai-qqbot-active-tab";
 const QUEUE_POLL_MS = 2000;
 
@@ -54,6 +54,12 @@ let currentStatus = null;
 let activeTab = "overview";
 let tasksBusy = false;
 let blockedBusy = false;
+let personalizeReady = false;
+const personalizeMeta = {
+  actions: [],
+  phraseCategories: [],
+  defaults: { commands: [], phrases: {} },
+};
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -268,6 +274,8 @@ function applyStatus(res, { quiet = false } = {}) {
   } else {
     autoHint.classList.add("hidden");
   }
+
+  if (res.personalize && !personalizeReady) renderPersonalizeEditor(res.personalize);
 }
 
 async function refreshStatus({ quiet = false } = {}) {
@@ -514,6 +522,202 @@ async function addToWhitelist(chatKey) {
   showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "已加入白名单", res.warning ? "info" : "ok", 6500);
 }
 
+function fieldLabel(text, control) {
+  const label = document.createElement("label");
+  label.append(document.createTextNode(text), control);
+  return label;
+}
+
+function createCommandRow(cmd) {
+  const actions =
+    Array.isArray(personalizeMeta.actions) && personalizeMeta.actions.length
+      ? personalizeMeta.actions
+      : [
+          { value: "queue", label: "任务队列" },
+          { value: "progress", label: "任务进度" },
+          { value: "cancel", label: "取消排队" },
+          { value: "help", label: "指令帮助" },
+          { value: "text", label: "随机回复（固定文本）" },
+        ];
+  const card = el("div", "command-card");
+  const head = el("div", "command-head");
+  head.append(el("strong", "", "固定指令"));
+  const controls = el("div", "row");
+  const enableLabel = el("label", "check");
+  const enable = document.createElement("input");
+  enable.type = "checkbox";
+  enable.dataset.field = "enabled";
+  enable.checked = cmd.enabled !== false;
+  enableLabel.append(enable, document.createTextNode("启用"));
+  const delBtn = el("button", "btn ghost sm", "删除");
+  delBtn.type = "button";
+  delBtn.addEventListener("click", () => card.remove());
+  controls.append(enableLabel, delBtn);
+  head.append(controls);
+  card.append(head);
+
+  const trigger = document.createElement("input");
+  trigger.type = "text";
+  trigger.value = cmd.trigger || "";
+  trigger.dataset.field = "trigger";
+  trigger.placeholder = "例如：任务进度,进度";
+  trigger.autocomplete = "off";
+  card.append(fieldLabel("触发词（逗号分隔多个别名）", trigger));
+
+  const action = document.createElement("select");
+  action.dataset.field = "action";
+  for (const item of actions) {
+    const opt = document.createElement("option");
+    opt.value = item.value;
+    opt.textContent = item.label || item.value;
+    action.append(opt);
+  }
+  if (!actions.some((a) => a.value === cmd.action)) {
+    const opt = document.createElement("option");
+    opt.value = cmd.action || "text";
+    opt.textContent = cmd.action || "text";
+    action.append(opt);
+  }
+  action.value = cmd.action || "text";
+  card.append(fieldLabel("动作类型", action));
+
+  const desc = document.createElement("input");
+  desc.type = "text";
+  desc.value = cmd.description || "";
+  desc.dataset.field = "description";
+  desc.placeholder = "显示在「帮助」指令里，可留空";
+  desc.autocomplete = "off";
+  card.append(fieldLabel("说明", desc));
+
+  const replies = document.createElement("textarea");
+  replies.rows = 3;
+  replies.value = Array.isArray(cmd.replies) ? cmd.replies.join("\n") : "";
+  replies.dataset.field = "replies";
+  replies.placeholder = "每行一条回复文案，每次随机选一条发送";
+  const repliesLabel = fieldLabel("回复文案（随机回复专用，每行一条）", replies);
+  card.append(repliesLabel);
+
+  const updateVisibility = () => repliesLabel.classList.toggle("hidden", action.value !== "text");
+  action.addEventListener("change", updateVisibility);
+  updateVisibility();
+  return card;
+}
+
+function renderCommandEditor(commands) {
+  const list = $("commandList");
+  if (!list) return;
+  list.replaceChildren();
+  if (!Array.isArray(commands) || !commands.length) {
+    list.append(el("div", "command-empty", "还没有固定指令，点「新增指令」添加，或点「恢复默认」。"));
+    return;
+  }
+  for (const cmd of commands) list.append(createCommandRow(cmd || {}));
+}
+
+function collectCommands() {
+  const list = $("commandList");
+  if (!list) return [];
+  return Array.from(list.querySelectorAll(".command-card")).map((card) => {
+    const get = (field) => card.querySelector(`[data-field="${field}"]`);
+    const repliesEl = get("replies");
+    return {
+      trigger: (get("trigger")?.value || "").trim(),
+      action: get("action")?.value || "text",
+      description: (get("description")?.value || "").trim(),
+      replies: repliesEl
+        ? repliesEl.value
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [],
+      enabled: Boolean(get("enabled")?.checked),
+    };
+  });
+}
+
+function renderPhraseEditor(phrases) {
+  const list = $("phraseList");
+  if (!list) return;
+  list.replaceChildren();
+  const categories = Array.isArray(personalizeMeta.phraseCategories) ? personalizeMeta.phraseCategories : [];
+  if (!categories.length) {
+    list.append(el("div", "command-empty", "读取提示语类别中…"));
+    return;
+  }
+  for (const cat of categories) {
+    const details = el("details", "phrase-cat");
+    const summary = el("summary");
+    const values = phrases && Array.isArray(phrases[cat.id]) ? phrases[cat.id] : [];
+    summary.append(el("span", "", cat.label || cat.id), el("span", "phrase-count", `${values.length} 条`));
+    details.append(summary);
+    if (cat.placeholders) details.append(el("div", "muted small", `可用变量：${cat.placeholders}`));
+    const ta = document.createElement("textarea");
+    ta.rows = 3;
+    ta.dataset.phraseId = cat.id;
+    ta.placeholder = "每行一条，留空行忽略";
+    ta.value = values.join("\n");
+    details.append(ta);
+    list.append(details);
+  }
+}
+
+function collectPhrases() {
+  const out = {};
+  document.querySelectorAll("#phraseList textarea[data-phrase-id]").forEach((ta) => {
+    out[ta.dataset.phraseId] = ta.value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  });
+  return out;
+}
+
+function renderPersonalizeEditor(personalize) {
+  if (!personalize || typeof personalize !== "object") return;
+  if (Array.isArray(personalize.actions) && personalize.actions.length) {
+    personalizeMeta.actions = personalize.actions.map((a) => ({ value: a.value, label: a.label || a.value }));
+  }
+  if (Array.isArray(personalize.phraseCategories) && personalize.phraseCategories.length) {
+    personalizeMeta.phraseCategories = personalize.phraseCategories.map((c) => ({
+      id: c.id,
+      label: c.label || c.id,
+      placeholders: c.placeholders || "",
+    }));
+  }
+  if (personalize.defaults && typeof personalize.defaults === "object") {
+    personalizeMeta.defaults = {
+      commands: Array.isArray(personalize.defaults.commands) ? JSON.parse(JSON.stringify(personalize.defaults.commands)) : [],
+      phrases:
+        personalize.defaults.phrases && typeof personalize.defaults.phrases === "object"
+          ? JSON.parse(JSON.stringify(personalize.defaults.phrases))
+          : {},
+    };
+  }
+  renderCommandEditor(Array.isArray(personalize.commands) ? personalize.commands : []);
+  renderPhraseEditor(personalize.phrases && typeof personalize.phrases === "object" ? personalize.phrases : {});
+  personalizeReady = true;
+}
+
+async function savePersonalize() {
+  const res = await req("xhai.personalize.save", {
+    commands: collectCommands(),
+    phrases: collectPhrases(),
+  });
+  if (!res || res.ok === false) {
+    showToast(res?.error || "保存个性化设置失败", "error", 8000);
+    return;
+  }
+  if (res.personalize) renderPersonalizeEditor(res.personalize);
+  applyStatus(res, { quiet: true });
+  const hint = $("personalizeHint");
+  if (hint) {
+    hint.classList.remove("hidden");
+    hint.className = res.warning ? "hint warn" : "hint ok";
+    hint.textContent = res.warning ? `${res.message}；${res.warning}` : res.message || "个性化设置已保存";
+  }
+  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "个性化设置已保存", res.warning ? "info" : "ok", 6500);
+}
+
 function setActiveTab(tab, { persist = true } = {}) {
   if (!TAB_IDS.includes(tab)) tab = "overview";
   activeTab = tab;
@@ -533,6 +737,7 @@ function setActiveTab(tab, { persist = true } = {}) {
       /* 忽略存储失败 */
     }
   }
+  if (tab === "personalize" && !personalizeReady) void refreshStatus({ quiet: true });
   if (tab === "queue") void refreshTasks({ quiet: true });
   if (tab === "logs") {
     void refreshLogs();
@@ -660,6 +865,29 @@ async function init() {
       showToast(res.error || "恢复默认值失败", "error", 8000);
     }
   });
+  wire("addCommandBtn", async () => {
+    const list = $("commandList");
+    if (!list) return;
+    list.querySelector(".command-empty")?.remove();
+    const row = createCommandRow({ trigger: "", action: "text", description: "", replies: [], enabled: true });
+    list.append(row);
+    const input = row.querySelector('[data-field="trigger"]');
+    if (input) input.focus();
+  });
+  wire("resetCommandsBtn", async () => {
+    const defaults =
+      personalizeMeta.defaults && Array.isArray(personalizeMeta.defaults.commands) ? personalizeMeta.defaults.commands : [];
+    renderCommandEditor(JSON.parse(JSON.stringify(defaults)));
+    showToast("已填入默认固定指令，点「保存个性化设置」生效", "info", 4000);
+  });
+  wire("resetPhrasesBtn", async () => {
+    const defaults =
+      personalizeMeta.defaults && personalizeMeta.defaults.phrases ? personalizeMeta.defaults.phrases : {};
+    renderPhraseEditor(JSON.parse(JSON.stringify(defaults)));
+    showToast("已填入默认提示语，点「保存个性化设置」生效", "info", 4000);
+  });
+  wire("savePersonalizeBtn", savePersonalize);
+  wire("savePersonalizeBtnBottom", savePersonalize);
 
   wire("loadBotsBtn", async () => {
     await loadBots();

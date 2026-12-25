@@ -26,8 +26,134 @@ const DEFAULT_CONFIG = {
   maxQueueLength: 20,
   autoStart: true,
   orcaCliPath: "",
+  commands: null,
+  phrases: null,
 };
 const CONFIG_FIELDS = Object.keys(DEFAULT_CONFIG);
+
+const PHRASE_DEFS = [
+  { id: "ack_immediate", label: "任务回执 · 立即处理", placeholders: "{ahead}、{user}", defaults: ["收到，我这就去处理，弄好了回复你～"] },
+  { id: "ack_queued", label: "任务回执 · 排队等待", placeholders: "{ahead}、{user}", defaults: ["收到，前面还有 {ahead} 条在处理，轮到我就马上回复你～"] },
+  { id: "queue_title", label: "任务队列 · 标题", placeholders: "", defaults: ["📋 当前任务队列"] },
+  { id: "queue_empty", label: "任务队列 · 队列为空", placeholders: "", defaults: ["现在队列是空的，随时可以派活～"] },
+  { id: "queue_full", label: "任务队列 · 队列已满", placeholders: "{limit}、{user}", defaults: ["我手头排队的任务有点多，等前面的处理完再叫我吧～"] },
+  { id: "progress_title", label: "任务进度 · 标题", placeholders: "", defaults: ["📊 任务进度"] },
+  { id: "progress_empty", label: "任务进度 · 暂无任务", placeholders: "", defaults: ["现在没有进行中的任务，最近也没有完成记录～"] },
+  { id: "cancel_success", label: "取消排队 · 成功", placeholders: "", defaults: ["好的，已经帮你取消这条排队啦～"] },
+  { id: "cancel_active", label: "取消排队 · 进行中无法取消", placeholders: "", defaults: ["这条已经在处理中了，撤不回来啦，等它跑完就好～"] },
+  { id: "cancel_none", label: "取消排队 · 没有可取消的任务", placeholders: "", defaults: ["你现在没有在排队的任务哦～"] },
+  { id: "cancel_not_mine", label: "取消排队 · 不是自己的任务", placeholders: "", defaults: ["这条任务不是你发起的，只有发起人本人才能取消排队哦～"] },
+  { id: "cancel_out_of_range", label: "取消排队 · 序号不存在", placeholders: "{pos}", defaults: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"] },
+  { id: "task_timeout", label: "任务通知 · 超时", placeholders: "", defaults: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"] },
+  { id: "task_failed", label: "任务通知 · 失败", placeholders: "", defaults: ["不好意思，这条没处理成功，稍后再发我试试吧～"] },
+  { id: "task_reply_missing", label: "任务通知 · 回复未发出", placeholders: "", defaults: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"] },
+  { id: "help_title", label: "指令帮助 · 标题", placeholders: "", defaults: ["📖 可用固定指令"] },
+  { id: "help_footer", label: "指令帮助 · 底部说明", placeholders: "", defaults: ["私聊直接发送指令；群聊需 @我（开启全量消息后也可直接发送指令词）；仅白名单会话生效。"] },
+];
+
+const PERSONALIZE_ACTIONS = [
+  { value: "queue", label: "任务队列" },
+  { value: "progress", label: "任务进度" },
+  { value: "cancel", label: "取消排队" },
+  { value: "help", label: "指令帮助" },
+  { value: "text", label: "随机回复（固定文本）" },
+];
+const PERSONALIZE_ACTION_VALUES = new Set(PERSONALIZE_ACTIONS.map((a) => a.value));
+
+function defaultCommands() {
+  return [
+    { trigger: "查看队列,队列状态,队列", action: "queue", replies: [], description: "查看当前会话的任务队列", enabled: true },
+    { trigger: "任务进度,进度", action: "progress", replies: [], description: "查看当前会话的任务进度与最近完成", enabled: true },
+    { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队的任务（可加序号：取消排队 2）", enabled: true },
+    { trigger: "帮助,指令", action: "help", replies: [], description: "查看可用固定指令", enabled: true },
+  ];
+}
+
+function defaultPhrases() {
+  const out = {};
+  for (const def of PHRASE_DEFS) out[def.id] = [...def.defaults];
+  return out;
+}
+
+function normalizeCommands(raw) {
+  if (!Array.isArray(raw)) return defaultCommands();
+  const out = [];
+  for (const item of raw.slice(0, 30)) {
+    if (!item || typeof item !== "object") continue;
+    const action = PERSONALIZE_ACTION_VALUES.has(item.action) ? item.action : "text";
+    const replies = Array.isArray(item.replies)
+      ? item.replies
+          .map((r) => String(r ?? "").trim())
+          .filter(Boolean)
+          .map((r) => r.slice(0, 1500))
+          .slice(0, 10)
+      : [];
+    out.push({
+      trigger: String(item.trigger ?? "").trim().slice(0, 200),
+      action,
+      replies,
+      description: String(item.description ?? "").trim().slice(0, 80),
+      enabled: item.enabled !== false,
+    });
+  }
+  return out;
+}
+
+function normalizePhrases(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const def of PHRASE_DEFS) {
+    const val = src[def.id];
+    let list = [];
+    if (Array.isArray(val)) list = val;
+    else if (typeof val === "string") list = val.split(/\r?\n/);
+    list = list
+      .map((s) => String(s ?? "").trim())
+      .filter(Boolean)
+      .map((s) => s.slice(0, 300))
+      .slice(0, 20);
+    out[def.id] = list.length ? list : [...def.defaults];
+  }
+  return out;
+}
+
+function triggerKeys(trigger) {
+  return String(trigger || "")
+    .split(/[,，、]/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function validatePersonalize(commands) {
+  if (!Array.isArray(commands)) return "固定指令格式不正确";
+  if (commands.length > 30) return "固定指令最多 30 条";
+  const seen = new Map();
+  for (let i = 0; i < commands.length; i++) {
+    const cmd = commands[i];
+    const label = `第 ${i + 1} 条指令`;
+    if (!PERSONALIZE_ACTION_VALUES.has(cmd.action)) return `${label}的动作类型无效`;
+    const keys = triggerKeys(cmd.trigger);
+    if (!keys.length) return `${label}缺少触发词`;
+    if (cmd.action === "text" && !(Array.isArray(cmd.replies) && cmd.replies.length)) {
+      return `固定回复指令「${keys[0]}」至少需要一条回复文案`;
+    }
+    for (const key of keys) {
+      if (seen.has(key)) return `触发词「${key}」重复了（第 ${seen.get(key)} 条与第 ${i + 1} 条），请合并或修改`;
+      seen.set(key, i + 1);
+    }
+  }
+  return "";
+}
+
+function buildPersonalizePayload(config) {
+  return {
+    commands: config.commands,
+    phrases: config.phrases,
+    actions: PERSONALIZE_ACTIONS,
+    phraseCategories: PHRASE_DEFS.map(({ id, label, placeholders }) => ({ id, label, placeholders: placeholders || "" })),
+    defaults: { commands: defaultCommands(), phrases: defaultPhrases() },
+  };
+}
 
 let api = null;
 let bridgeChild = null;
@@ -79,6 +205,8 @@ function normalizeConfig(raw) {
     maxQueueLength: clampInt(merged.maxQueueLength, 1, 100, 20),
     autoStart: merged.autoStart !== false,
     orcaCliPath: String(merged.orcaCliPath || "").trim(),
+    commands: normalizeCommands(merged.commands),
+    phrases: normalizePhrases(merged.phrases),
   };
 }
 
@@ -238,6 +366,8 @@ function buildAutomationPrompt(config) {
 [qqbot-config]
 wakeKeywords=${keywords}
 wakeWindowMinutes=${config.wakeWindowMinutes}
+commandsBase64=${Buffer.from(JSON.stringify(config.commands || []), "utf8").toString("base64")}
+phrasesBase64=${Buffer.from(JSON.stringify(config.phrases || {}), "utf8").toString("base64")}
 [/qqbot-config]`;
 }
 
@@ -555,6 +685,7 @@ async function buildStatusPayload(bundle) {
       replyScript: replyScriptPath().replace(/\\/g, "/"),
       automationName: AUTOMATION_NAME,
     },
+    personalize: buildPersonalizePayload(config),
   };
 }
 
@@ -694,7 +825,42 @@ async function handleWhitelistAdd(input) {
   return { ...status, ok: true, message, warning };
 }
 
-// ---------- 面板请求处理 ----------
+async function handlePersonalizeSave(input) {
+  const { config: current, secrets } = await readBundle();
+  const next = normalizeConfig({
+    ...current,
+    commands:
+      input && Object.prototype.hasOwnProperty.call(input, "commands") ? input.commands : current.commands,
+    phrases:
+      input && Object.prototype.hasOwnProperty.call(input, "phrases") ? input.phrases : current.phrases,
+  });
+  const error = validatePersonalize(next.commands);
+  if (error) return { ok: false, error };
+  await saveConfig(next);
+  let warning = "";
+  let synced = false;
+  if (next.automationId) {
+    try {
+      await syncAutomation(next, { createIfMissing: false });
+      synced = true;
+      wlog(`已保存个性化设置（固定指令 ${next.commands.length} 条；提示语类别 ${PHRASE_DEFS.length} 个）`);
+    } catch (e) {
+      warning = `个性化设置已保存，但同步「QQ 消息」自动化失败：${e.message}`;
+      wlog(warning);
+    }
+  } else {
+    warning = "个性化设置已保存，但还没有「QQ 消息」自动化";
+  }
+  const refreshed = synced ? await refreshBridgeConfig(next, secrets) : false;
+  await monitorOnce();
+  const status = await buildStatusPayload({ config: next, secrets });
+  let message;
+  if (!synced) message = "个性化设置已保存，但同步自动化未成功";
+  else if (refreshed) message = "个性化设置已保存，立即生效";
+  else if (bridgeChild) message = "个性化设置已保存，连接器约 20 秒内自动生效";
+  else message = "个性化设置已保存，启动连接器后生效";
+  return { ...status, ok: true, message, warning };
+}
 function asString(v, fallback = "") {
   return typeof v === "string" ? v : fallback;
 }
@@ -889,6 +1055,7 @@ export default async function activate(orca) {
   orca.panels.handle("xhai.tasks.list", wrap(handleTasksList));
   orca.panels.handle("xhai.blocked.list", wrap(handleBlockedList));
   orca.panels.handle("xhai.whitelist.add", wrap(handleWhitelistAdd));
+  orca.panels.handle("xhai.personalize.save", wrap(handlePersonalizeSave));
 
   const { config, secrets } = await readBundle();
   // 确保 reply.mjs 与配置已写入数据目录

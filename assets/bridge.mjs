@@ -404,12 +404,82 @@ async function resolveGatewayUrl() {
 // ---------- 卡片配置（Orca「QQ 消息」自动化 prompt 里的 [qqbot-config] 块） ----------
 const DEFAULT_WAKE_KEYWORDS = ["小助理", "程少的小助理"];
 const DEFAULT_WAKE_WINDOW_MINUTES = 10;
+const PHRASE_DEFAULTS = {
+  ack_immediate: ["收到，我这就去处理，弄好了回复你～"],
+  ack_queued: ["收到，前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
+  queue_title: ["📋 当前任务队列"],
+  queue_empty: ["现在队列是空的，随时可以派活～"],
+  queue_full: ["我手头排队的任务有点多，等前面的处理完再叫我吧～"],
+  progress_title: ["📊 任务进度"],
+  progress_empty: ["现在没有进行中的任务，最近也没有完成记录～"],
+  cancel_success: ["好的，已经帮你取消这条排队啦～"],
+  cancel_active: ["这条已经在处理中了，撤不回来啦，等它跑完就好～"],
+  cancel_none: ["你现在没有在排队的任务哦～"],
+  cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消排队哦～"],
+  cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
+  task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
+  task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
+  task_reply_missing: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"],
+  help_title: ["📖 可用固定指令"],
+  help_footer: ["私聊直接发送指令；群聊需 @我（开启全量消息后也可直接发送指令词）；仅白名单会话生效。"],
+};
+const DEFAULT_LOCAL_COMMANDS = [
+  { trigger: "查看队列,队列状态,队列", action: "queue", replies: [], description: "查看当前会话的任务队列", enabled: true },
+  { trigger: "任务进度,进度", action: "progress", replies: [], description: "查看当前会话的任务进度与最近完成", enabled: true },
+  { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队的任务（可加序号：取消排队 2）", enabled: true },
+  { trigger: "帮助,指令", action: "help", replies: [], description: "查看可用固定指令", enabled: true },
+];
+const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "help", "text"]);
+function defaultRuntimeCommands() {
+  return DEFAULT_LOCAL_COMMANDS.map((c) => ({ ...c, replies: [...c.replies] }));
+}
+function sanitizeRuntimeCommands(raw) {
+  if (!Array.isArray(raw)) return defaultRuntimeCommands();
+  const out = [];
+  for (const item of raw.slice(0, 30)) {
+    if (!item || typeof item !== "object") continue;
+    out.push({
+      trigger: String(item.trigger || "").trim(),
+      action: RUNTIME_ACTIONS.has(item.action) ? item.action : "text",
+      replies: Array.isArray(item.replies) ? item.replies.map((r) => String(r ?? "")).filter(Boolean) : [],
+      description: String(item.description || "").trim(),
+      enabled: item.enabled !== false,
+    });
+  }
+  return out;
+}
+function sanitizeRuntimePhrases(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw)) {
+    if (!Array.isArray(val)) continue;
+    const list = val.map((x) => String(x ?? "").trim()).filter(Boolean);
+    if (list.length) out[key] = list;
+  }
+  return out;
+}
+function decodePromptJson(map, key) {
+  if (!map || !map[key]) return null;
+  try {
+    return JSON.parse(Buffer.from(map[key], "base64").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
 const DEFAULT_RUNTIME_CFG = {
   wakeKeywords: [...DEFAULT_WAKE_KEYWORDS],
   wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES,
   allowedChatKeys: null,
+  commands: defaultRuntimeCommands(),
+  phrases: {},
 };
-let runtimeCfg = { wakeKeywords: [...DEFAULT_WAKE_KEYWORDS], wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES, allowedChatKeys: null };
+let runtimeCfg = {
+  wakeKeywords: [...DEFAULT_WAKE_KEYWORDS],
+  wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES,
+  allowedChatKeys: null,
+  commands: defaultRuntimeCommands(),
+  phrases: {},
+};
 let runtimeCfgSignature = "";
 let runtimeCfgLoading = false;
 let runtimeCfgWarnedAt = 0;
@@ -442,7 +512,11 @@ function runtimeCfgFromPrompt(prompt) {
     const n = Number(map.wakeWindowMinutes);
     if (Number.isFinite(n) && n >= 0 && n <= 1440) wakeWindowMinutes = n;
   }
-  return { wakeKeywords, wakeWindowMinutes };
+  const rawCommands = decodePromptJson(map, "commandsBase64");
+  const rawPhrases = decodePromptJson(map, "phrasesBase64");
+  const commands = rawCommands === null ? defaultRuntimeCommands() : sanitizeRuntimeCommands(rawCommands);
+  const phrases = sanitizeRuntimePhrases(rawPhrases);
+  return { wakeKeywords, wakeWindowMinutes, commands, phrases };
 }
 function parseAllowedChatKeys(automation) {
   const on = Array.isArray(automation?.on) ? automation.on : [];
@@ -471,7 +545,7 @@ function applyRuntimeCfg(next) {
   pruneBlockedAllowedChats(next.allowedChatKeys);
   log(
     "info",
-    `已加载「QQ 消息」卡片配置：唤醒词=${next.wakeKeywords.length ? next.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${next.wakeWindowMinutes} 分钟；白名单会话=${next.allowedChatKeys ? `${next.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}`,
+    `已加载「QQ 消息」卡片配置：唤醒词=${next.wakeKeywords.length ? next.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${next.wakeWindowMinutes} 分钟；白名单会话=${next.allowedChatKeys ? `${next.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}；固定指令=${Array.isArray(next.commands) ? next.commands.length : 0} 条`,
   );
 }
 function refreshRuntimeConfig() {
@@ -660,12 +734,46 @@ function normalizeCommandText(text) {
     .replace(/[\s,，。.!！?？~～]+$/g, "")
     .trim();
 }
-function detectQueueCommand(text) {
-  const cmd = normalizeCommandText(text);
-  if (!cmd) return null;
-  if (/^(查看队列|队列状态|队列)$/.test(cmd)) return { type: "view" };
-  const m = /^取消排队(?:\s*第?\s*(\d+)\s*条?)?$/.exec(cmd);
-  if (m) return { type: "cancel", index: m[1] ? Number(m[1]) : null };
+function applyTemplateVars(template, vars = {}) {
+  return String(template ?? "").replace(/\{(\w+)\}/g, (match, key) => {
+    const value = vars[key];
+    return value === undefined || value === null || value === "" ? match : String(value);
+  });
+}
+function pickPhrase(category, vars = {}) {
+  const fallback = PHRASE_DEFAULTS[category] || [""];
+  const configured =
+    runtimeCfg.phrases && Array.isArray(runtimeCfg.phrases[category]) && runtimeCfg.phrases[category].length
+      ? runtimeCfg.phrases[category]
+      : null;
+  const list = configured || fallback;
+  const template = list[Math.floor(Math.random() * list.length)] || "";
+  return applyTemplateVars(template, vars);
+}
+function getEnabledLocalCommands() {
+  const list = Array.isArray(runtimeCfg.commands) ? runtimeCfg.commands : DEFAULT_LOCAL_COMMANDS;
+  return list.filter((cmd) => cmd && cmd.enabled !== false && String(cmd.trigger || "").trim());
+}
+function detectLocalCommand(text) {
+  const cmdText = normalizeCommandText(text);
+  if (!cmdText) return null;
+  const lower = cmdText.toLowerCase();
+  for (const cmd of getEnabledLocalCommands()) {
+    const triggers = String(cmd.trigger || "")
+      .split(/[,，、]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const trigger of triggers) {
+      const t = trigger.toLowerCase();
+      if (!t) continue;
+      if (cmd.action === "cancel") {
+        const m = new RegExp(`^${escapeRegExp(t)}(?:\\s*第?\\s*(\\d+)\\s*条?)?$`).exec(lower);
+        if (m) return { action: "cancel", index: m[1] ? Number(m[1]) : null, command: cmd };
+      } else if (lower === t) {
+        return { action: cmd.action || "text", command: cmd };
+      }
+    }
+  }
   return null;
 }
 function sleep(ms) {
@@ -750,12 +858,12 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  const queueCmd = detectQueueCommand(content);
-  if (queueCmd) {
+  const localCmd = detectLocalCommand(content);
+  if (localCmd) {
     state.seen[msgId] = Date.now();
     pruneState();
     saveState();
-    await handleQueueCommand(queueCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
+    await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
     return;
   }
 
@@ -909,11 +1017,17 @@ async function sendQQActive(chatType, target, content, opts = {}) {
   return qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content });
 }
 async function sendCommandReply(chatType, target, msgId, content, opts = {}) {
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const maxParts = Math.min(chatType === "c2c" ? 4 : 5, Math.max(1, Number(cfg.maxRepliesPerMessage) || 5));
+  const parts = splitReply(content, maxLen).slice(0, maxParts);
+  if (!parts.length) return;
   try {
-    await sendQQPassive(chatType, target, msgId, 1, content, opts);
-    log("info", `已回复队列指令：${content.slice(0, 50)}`);
+    for (let i = 0; i < parts.length; i++) {
+      await sendQQPassive(chatType, target, msgId, i + 1, parts[i], { ...opts, includeMention: i === 0 });
+    }
+    log("info", `已回复指令：${parts[0].slice(0, 50)}`);
   } catch (e) {
-    log("error", `回复队列指令失败：${e.message}`);
+    log("error", `回复指令失败：${e.message}`);
   }
 }
 function getOrcaHookId() {
@@ -1073,11 +1187,37 @@ async function buildTasksSnapshot() {
 function previewText(text, max = 28) {
   return truncate(String(text || "").replace(/\s+/g, " ").trim(), max);
 }
+function formatDurationShort(ms) {
+  let s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${s % 60} 秒`;
+  const h = Math.floor(m / 60);
+  return `${h} 小时 ${m % 60} 分`;
+}
+function formatRelativeTime(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "刚刚";
+  const diff = Math.max(0, Date.now() - n);
+  if (diff < 60 * 1000) return "刚刚";
+  if (diff < 3600 * 1000) return `${Math.floor(diff / 60000)} 分钟前`;
+  if (diff < 24 * 3600 * 1000) return `${Math.floor(diff / 3600000)} 小时前`;
+  return `${Math.floor(diff / 86400000)} 天前`;
+}
+function getCancelTriggerLabel() {
+  const cmd = getEnabledLocalCommands().find((c) => c.action === "cancel");
+  if (!cmd) return "取消排队";
+  const triggers = String(cmd.trigger || "")
+    .split(/[,，、]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return triggers[0] || "取消排队";
+}
 function formatQueueStatus(chatKey) {
   const active = state.activeTasks[chatKey];
   const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
-  if (!active && !waiting.length) return "现在队列是空的，随时可以派活～";
-  const lines = ["📋 当前任务队列"];
+  if (!active && !waiting.length) return pickPhrase("queue_empty");
+  const lines = [pickPhrase("queue_title")];
   let pos = 1;
   if (active?.task) {
     lines.push(`进行中：${pos}. ${active.task.userName || "群友"}：${previewText(active.task.content)}`);
@@ -1089,22 +1229,110 @@ function formatQueueStatus(chatKey) {
     lines.push(`排队中：${pos + i}. ${task.userName || "群友"}：${previewText(task.content)}（前面还有 ${ahead} 条）`);
   });
   if (waiting.length > shown.length) lines.push(`…还有 ${waiting.length - shown.length} 条排在后面`);
-  if (waiting.length) lines.push("想取消自己的排队任务，发「取消排队」或「取消排队 序号」就行～");
+  if (waiting.length) {
+    const trig = getCancelTriggerLabel();
+    lines.push(`想取消自己的排队任务，发「${trig}」或「${trig} 序号」就行～`);
+  }
   return lines.join("\n");
 }
-async function handleQueueCommand(cmd, info) {
+async function formatTaskProgress(chatKey) {
+  const snap = await buildTasksSnapshot();
+  const running = snap.tasks.running.filter((t) => t.chatKey === chatKey);
+  const waiting = snap.tasks.waiting.filter((t) => t.chatKey === chatKey);
+  const pending = snap.tasks.pending.filter((t) => t.chatKey === chatKey);
+  const recent = snap.recent.filter((r) => r.chatKey === chatKey).slice(0, 3);
+  if (!running.length && !waiting.length && !pending.length && !recent.length) return pickPhrase("progress_empty");
+  const lines = [pickPhrase("progress_title")];
+  let pos = 1;
+  for (const task of running) {
+    lines.push(
+      `执行中：${pos++}. ${task.userName || "群友"}：${previewText(task.content, 24)}（已执行 ${formatDurationShort(task.runMs)}，剩余 ${formatDurationShort(task.remainingMs)}）`,
+    );
+  }
+  for (const task of waiting) {
+    lines.push(
+      `等待中：${pos++}. ${task.userName || "群友"}：${previewText(task.content, 24)}（已交给 Orca ${formatDurationShort(task.runMs)}）`,
+    );
+  }
+  for (const task of pending) {
+    lines.push(
+      `排队中：${pos++}. ${task.userName || "群友"}：${previewText(task.content, 24)}（${task.ahead > 0 ? `前面还有 ${task.ahead} 条` : "马上轮到"}）`,
+    );
+  }
+  if (recent.length) {
+    const statusText = {
+      completed: "已完成",
+      failed: "失败",
+      timeout: "超时",
+      ignored: "已忽略",
+      cancelled: "已取消",
+      missed: "未响应",
+      refused: "被拒绝",
+      unverifiable: "未确认",
+      unavailable: "不可用",
+    };
+    lines.push("最近完成：");
+    for (const record of recent) {
+      lines.push(
+        `- ${statusText[record.status] || record.status || "已结束"}｜${record.userName || "群友"}：${previewText(record.content, 20)}（${formatRelativeTime(record.finishedAt)}）`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+function formatHelpText() {
+  const lines = [pickPhrase("help_title")];
+  const commands = getEnabledLocalCommands();
+  if (!commands.length) {
+    lines.push("（现在没有可用的固定指令）");
+  } else {
+    for (const cmd of commands) {
+      const triggers = String(cmd.trigger || "")
+        .split(/[,，、]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      let label = triggers.join(" / ");
+      if (cmd.action === "cancel") label += " [序号]";
+      const desc = String(cmd.description || "").trim();
+      lines.push(`· ${label}${desc ? `：${desc}` : ""}`);
+    }
+  }
+  lines.push(pickPhrase("help_footer"));
+  return lines.join("\n");
+}
+async function handleLocalCommand(match, info) {
   const { chatType, target, chatKey, msgId, userOpenid, userName } = info;
   const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
-  if (cmd.type === "view") {
+  if (match.action === "queue") {
     await sendCommandReply(chatType, target, msgId, formatQueueStatus(chatKey), mentionOpts);
     return;
   }
-  if (cmd.type === "cancel") {
+  if (match.action === "progress") {
+    await sendCommandReply(chatType, target, msgId, await formatTaskProgress(chatKey), mentionOpts);
+    return;
+  }
+  if (match.action === "help") {
+    await sendCommandReply(chatType, target, msgId, formatHelpText(), mentionOpts);
+    return;
+  }
+  if (match.action === "text") {
+    const variants = Array.isArray(match.command?.replies) ? match.command.replies.filter(Boolean) : [];
+    if (!variants.length) {
+      log("warn", `固定指令没有可用回复：trigger=${match.command?.trigger || ""}`);
+      return;
+    }
+    const picked = variants[Math.floor(Math.random() * variants.length)];
+    const rendered = applyTemplateVars(picked, { user: userName || "朋友", bot: botUsername || "机器人" });
+    await sendCommandReply(chatType, target, msgId, rendered, mentionOpts);
+    log("info", `已回复固定指令（随机文案）：${previewText(rendered, 30)}`);
+    return;
+  }
+  if (match.action === "cancel") {
     const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
     const active = state.activeTasks[chatKey];
     const offset = active ? 1 : 0;
     let idx = -1;
-    if (cmd.index === null) {
+    if (match.index === null) {
       for (let i = waiting.length - 1; i >= 0; i--) {
         if (waiting[i].userOpenid === userOpenid) {
           idx = i;
@@ -1113,32 +1341,26 @@ async function handleQueueCommand(cmd, info) {
       }
       if (idx < 0) {
         const activeMine = active?.task?.userOpenid === userOpenid;
-        await sendCommandReply(
-          chatType,
-          target,
-          msgId,
-          activeMine ? "这条已经在处理中了，撤不回来啦，等它跑完就好～" : "你现在没有在排队的任务哦～",
-          mentionOpts,
-        );
+        await sendCommandReply(chatType, target, msgId, activeMine ? pickPhrase("cancel_active") : pickPhrase("cancel_none"), mentionOpts);
         return;
       }
     } else {
-      const pos = cmd.index;
+      const pos = match.index;
       if (pos <= 0 || pos > offset + waiting.length) {
-        await sendCommandReply(chatType, target, msgId, `队列里没有第 ${pos} 条哦，发「查看队列」看看当前排到哪了～`, mentionOpts);
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
         return;
       }
       if (active && pos === 1) {
-        await sendCommandReply(chatType, target, msgId, "这条已经在处理中了，撤不回来啦，等它跑完就好～", mentionOpts);
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_active"), mentionOpts);
         return;
       }
       idx = pos - offset - 1;
       if (idx < 0 || idx >= waiting.length) {
-        await sendCommandReply(chatType, target, msgId, `队列里没有第 ${pos} 条哦，发「查看队列」看看当前排到哪了～`, mentionOpts);
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
         return;
       }
       if (waiting[idx].userOpenid !== userOpenid) {
-        await sendCommandReply(chatType, target, msgId, "这条任务不是你发起的，只有发起人本人才能取消排队哦～", mentionOpts);
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
         return;
       }
     }
@@ -1151,7 +1373,7 @@ async function handleQueueCommand(cmd, info) {
     pruneState();
     saveState();
     log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
-    await sendCommandReply(chatType, target, msgId, "好的，已经帮你取消这条排队啦～", mentionOpts);
+    await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_success"), mentionOpts);
   }
 }
 
@@ -1165,10 +1387,16 @@ async function enqueueTask(norm, classification) {
     log("warn", `任务队列已满（${waiting.length}/${maxQueue}），拒绝：msg_id=${norm.msgId} chat_key=${chatKey}`);
     state.seen[norm.msgId] = now;
     saveState();
-    await sendCommandReply(norm.chatType, norm.target, norm.msgId, "我手头排队的任务有点多，等前面的处理完再叫我吧～", {
-      mentionOpenid: norm.userOpenid,
-      userName: norm.userName || "",
-    });
+    await sendCommandReply(
+      norm.chatType,
+      norm.target,
+      norm.msgId,
+      pickPhrase("queue_full", { limit: maxQueue, user: norm.userName || "朋友" }),
+      {
+        mentionOpenid: norm.userOpenid,
+        userName: norm.userName || "",
+      },
+    );
     return;
   }
   const ahead = (active ? 1 : 0) + waiting.length;
@@ -1216,8 +1444,8 @@ async function enqueueTask(norm, classification) {
   );
   const ackText =
     ahead > 0
-      ? `收到，前面还有 ${ahead} 条在处理，轮到我就马上回复你～`
-      : "收到，我这就去处理，弄好了回复你～";
+      ? pickPhrase("ack_queued", { ahead, user: norm.userName || "朋友" })
+      : pickPhrase("ack_immediate", { ahead: 0, user: norm.userName || "朋友" });
   try {
     await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, ackText, {
       mentionOpenid: norm.userOpenid,
@@ -1347,7 +1575,7 @@ async function finishTask(chatKey, status) {
   if (status === "completed") {
     log("info", `排队任务完成：msg_id=${task.msgId} chat_key=${chatKey}`);
     if (!task.replied) {
-      await sendNoticeToChat(task, "这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～");
+      await sendNoticeToChat(task, pickPhrase("task_reply_missing"));
     }
   } else if (status === "ignored") {
     removeContextEntry(chatKey, task.msgId);
@@ -1356,12 +1584,12 @@ async function finishTask(chatKey, status) {
   } else if (status === "timeout") {
     state.cancelled[task.msgId] = Date.now();
     log("warn", `排队任务超时：msg_id=${task.msgId} chat_key=${chatKey}`);
-    await sendNoticeToChat(task, "不好意思，这条处理超时了，麻烦再发一次，我马上重试～");
+    await sendNoticeToChat(task, pickPhrase("task_timeout"));
     delete state.pending[task.msgId];
   } else {
     state.cancelled[task.msgId] = Date.now();
     log("warn", `排队任务未成功完成（${status}）：msg_id=${task.msgId} chat_key=${chatKey}`);
-    await sendNoticeToChat(task, "不好意思，这条没处理成功，稍后再发我试试吧～");
+    await sendNoticeToChat(task, pickPhrase("task_failed"));
     delete state.pending[task.msgId];
   }
   pruneState();
@@ -1460,12 +1688,12 @@ async function handleGroupFullMessage(d) {
     return;
   }
 
-  const queueCmd = detectQueueCommand(content);
-  if (queueCmd) {
+  const localCmd = detectLocalCommand(content);
+  if (localCmd) {
     state.seen[msgId] = Date.now();
     pruneState();
     saveState();
-    await handleQueueCommand(queueCmd, {
+    await handleLocalCommand(localCmd, {
       chatType: "group",
       target: groupOpenid,
       chatKey,

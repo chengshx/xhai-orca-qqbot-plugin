@@ -781,3 +781,82 @@ textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---------- 个性化 ---------- */
+.command-list,
+.phrase-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.command-empty {
+  color: var(--orca-muted-foreground);
+  font-size: 11px;
+}
+
+.command-card {
+  background: var(--orca-background);
+  border: 1px solid var(--orca-border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+}
+
+.command-head {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.command-head strong {
+  font-size: 11px;
+}
+
+.command-head .row {
+  gap: 6px;
+}
+
+.command-head .check {
+  font-size: 11px;
+  gap: 4px;
+}
+
+.phrase-cat {
+  background: var(--orca-background);
+  border: 1px solid var(--orca-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.phrase-cat > summary {
+  align-items: center;
+  cursor: pointer;
+  display: flex;
+  font-size: 11px;
+  font-weight: 600;
+  gap: 6px;
+  justify-content: space-between;
+  user-select: none;
+}
+
+.phrase-cat[open] > summary {
+  margin-bottom: 5px;
+}
+
+.phrase-cat .phrase-count {
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.phrase-cat .muted.small {
+  margin: 3px 0 4px;
+}
+
+.phrase-cat textarea {
+  min-height: 56px;
+}
