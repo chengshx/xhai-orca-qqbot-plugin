@@ -16,6 +16,16 @@ const CONFIG_INPUT_IDS = [
   "orcaCliPath",
 ];
 
+const ADVANCED_DEFAULTS = {
+  replyPort: 17890,
+  maxContextMessages: 10,
+  maxReplyChars: 1500,
+  taskTimeoutMinutes: 15,
+  maxQueueLength: 20,
+  autoStart: true,
+  orcaCliPath: "",
+};
+
 const TAB_IDS = ["overview", "config", "queue", "logs"];
 const TAB_STORAGE_KEY = "xhai-qqbot-active-tab";
 const QUEUE_POLL_MS = 2000;
@@ -549,6 +559,17 @@ function wireTabs() {
   });
 }
 
+function resetAdvancedForm() {
+  for (const [id, value] of Object.entries(ADVANCED_DEFAULTS)) {
+    if (id === "autoStart") {
+      const node = $("autoStart");
+      if (node) node.checked = Boolean(value);
+    } else {
+      setVal(id, value);
+    }
+  }
+}
+
 async function saveConfig({ silent = false } = {}) {
   const res = await req("xhai.config.save", collectForm());
   if (res.ok) {
@@ -626,6 +647,19 @@ async function init() {
   wire("saveBasicsBtn", () => saveConfig());
   wire("saveWhitelistBtn", () => saveConfig());
   wire("saveAdvancedBtn", () => saveConfig());
+  wire("resetAdvancedBtn", async () => {
+    resetAdvancedForm();
+    const res = await saveConfig({ silent: true });
+    if (res.ok) {
+      showToast(
+        res.warning ? `高级设置已恢复默认值；${res.warning}` : "高级设置已恢复默认值并保存",
+        res.warning ? "info" : "ok",
+        6500,
+      );
+    } else {
+      showToast(res.error || "恢复默认值失败", "error", 8000);
+    }
+  });
 
   wire("loadBotsBtn", async () => {
     await loadBots();
