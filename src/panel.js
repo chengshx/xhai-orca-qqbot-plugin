@@ -473,8 +473,10 @@ function setActiveTab(tab, { persist = true } = {}) {
     }
   }
   if (tab === "queue") void refreshTasks({ quiet: true });
-  if (tab === "logs") void refreshLogs();
-  if (tab === "config") void refreshBlocked({ quiet: true });
+  if (tab === "logs") {
+    void refreshLogs();
+    void refreshBlocked({ quiet: true });
+  }
 }
 
 function wireTabs() {
@@ -505,7 +507,6 @@ async function saveConfig({ silent = false } = {}) {
     applyStatus(res, { quiet: true });
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
-    if (activeTab === "config") void refreshBlocked({ quiet: true });
     if (!silent) {
       showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "配置已保存", res.warning ? "info" : "ok", 7000);
     }
@@ -542,6 +543,13 @@ async function init() {
   wire("refreshBlockedBtn", async () => {
     const res = await refreshBlocked();
     if (res && res.ok !== false) showToast("拦截列表已刷新", "info", 1500);
+  });
+  wire("goConfigWhitelistBtn", async () => {
+    setActiveTab("config");
+    setTimeout(() => {
+      const card = $("whitelistCard");
+      if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "start", behavior: "smooth" });
+    }, 60);
   });
   wire("startBtn", async () => {
     const res = await req("xhai.bridge.start", {});
@@ -631,7 +639,11 @@ async function init() {
     }
   });
 
-  wire("refreshLogsBtn", refreshLogs);
+  wire("refreshLogsBtn", async () => {
+    await refreshLogs();
+    await refreshBlocked({ quiet: true });
+    showToast("日志与拦截列表已刷新", "info", 1500);
+  });
   wire("openQqBtn", async () => {
     try {
       await orca.shell?.openExternal("https://q.qq.com/");
@@ -664,7 +676,7 @@ async function init() {
   }, QUEUE_POLL_MS);
 
   setInterval(() => {
-    if (document.hidden || activeTab !== "config" || busy || blockedBusy) return;
+    if (document.hidden || activeTab !== "logs" || busy || blockedBusy) return;
     void refreshBlocked({ quiet: true });
   }, 4000);
 }

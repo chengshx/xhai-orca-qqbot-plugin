@@ -12,7 +12,7 @@
         <div class="title-row">
           <div class="title-block">
             <h1>Xhai QQBot</h1>
-            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.3.0</div>
+            <div class="byline">作者 程少 (xhai) · Xhai QQBot v0.3.1</div>
           </div>
           <span id="statusBadge" class="badge neutral">加载中…</span>
         </div>
@@ -60,9 +60,9 @@
               「Webhook URL」，再点保存配置。
             </li>
             <li>
-              连接器会自动启动。在 QQ 私聊机器人或在群里 @它 发消息；被白名单拦截的会话会出现在「配置」页的
-              <b>最近拦截的会话</b> 列表里，点 <b>加入白名单</b> 即可放行（也可以从「日志」页复制
-              <code>chat_key=c2c:…</code> 或 <code>chat_key=group:…</code> 手动加入）。
+              连接器会自动启动。在 QQ 私聊机器人或在群里 @它 发消息；被白名单拦截的会话会出现在「日志」页的
+              <b>最近拦截的会话</b> 列表里，点 <b>加入白名单</b> 即可放行（也可以到「配置」页 →「白名单与唤醒」手动填写
+              openid，或在「日志」页复制 <code>chat_key=c2c:…</code> / <code>chat_key=group:…</code> 粘贴）。
             </li>
           </ol>
         </details>
@@ -100,19 +100,9 @@
           <div id="automationHint" class="hint hidden"></div>
         </section>
 
-        <section class="card" id="blockedCard">
-          <div class="row space">
-            <strong>最近拦截的会话</strong>
-            <button class="btn ghost sm" id="refreshBlockedBtn">刷新</button>
-          </div>
-          <div class="muted small">未在白名单里的私聊或群消息会汇总在这里，点「加入白名单」即可放行。</div>
-          <div id="blockedList" class="blocked-list">
-            <div class="blocked-empty">读取中…</div>
-          </div>
-        </section>
-
-        <section class="card">
+        <section class="card" id="whitelistCard">
           <h2>白名单与唤醒</h2>
+          <div class="muted small">不知道对方的 openid？到「日志」页的「最近拦截的会话」里查看并一键加入。</div>
           <label>
             允许的私聊 user_openid（每行或逗号一个；留空则私聊消息全部拦截）
             <textarea id="allowedC2C" rows="2" placeholder="例如：2574F32A70606E1560F5C0F30C167B63"></textarea>
@@ -219,6 +209,23 @@
             <button class="btn ghost sm" id="refreshLogsBtn">刷新</button>
           </div>
           <pre id="logBox" class="logs">（点击「刷新」读取日志）</pre>
+        </section>
+
+        <section class="card" id="blockedCard">
+          <div class="row space">
+            <strong>最近拦截的会话</strong>
+            <div class="row">
+              <button class="btn ghost sm" id="goConfigWhitelistBtn" title="前往「配置」页的「白名单与唤醒」手动填写">去配置页</button>
+              <button class="btn ghost sm" id="refreshBlockedBtn">刷新</button>
+            </div>
+          </div>
+          <div class="hint">
+            被白名单拦截的私聊或群消息会汇总在这里：点 <b>加入白名单</b> 会自动写入并立即放行；想手动填写或管理白名单，请到
+            <b>「配置」页 →「白名单与唤醒」</b>（也可以点右上角「去配置页」）。
+          </div>
+          <div id="blockedList" class="blocked-list">
+            <div class="blocked-empty">读取中…</div>
+          </div>
         </section>
       </section>
 

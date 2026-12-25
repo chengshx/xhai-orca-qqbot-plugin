@@ -353,7 +353,7 @@ textarea {
 
 .logs {
   margin: 0;
-  max-height: 220px;
+  max-height: 280px;
   overflow: auto;
   background: var(--orca-background);
   border: 1px solid var(--orca-border);
