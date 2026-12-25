@@ -43,6 +43,7 @@ let toastTimer = null;
 let currentStatus = null;
 let activeTab = "overview";
 let tasksBusy = false;
+let blockedBusy = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -379,6 +380,79 @@ async function refreshTasks({ quiet = false } = {}) {
   }
 }
 
+function renderBlockedRow(chat) {
+  const chatType = chat.chatType === "c2c" ? "c2c" : "group";
+  const row = el("div", "blocked-row");
+  const head = el("div", "blocked-head");
+  head.append(el("span", `chat-tag ${chatType}`, chatType === "c2c" ? "私聊" : "群聊"));
+  head.append(el("span", "blocked-name", chat.userName || (chatType === "c2c" ? "私聊用户" : "群成员")));
+  if ((chat.count || 1) > 1) head.append(el("span", "blocked-count", `×${chat.count}`));
+  head.append(el("span", "blocked-time", fmtClock(chat.lastSeenAt)));
+  row.append(head);
+
+  const content = el("div", "blocked-content", chat.content || "（无文本内容）");
+  content.title = chat.content || "";
+  row.append(content);
+
+  const foot = el("div", "blocked-foot");
+  const chatKey = chat.chatKey || `${chatType}:${chat.openid || ""}`;
+  const idEl = el("span", "blocked-id", chatKey);
+  idEl.title = chatKey;
+  foot.append(idEl);
+  const btn = el("button", "btn primary sm", "加入白名单");
+  btn.addEventListener("click", () => {
+    void withBusy(() => addToWhitelist(chatKey));
+  });
+  foot.append(btn);
+  row.append(foot);
+  return row;
+}
+
+function renderBlocked(res) {
+  const list = $("blockedList");
+  if (!list) return;
+  list.replaceChildren();
+  if (!res || res.available === false) {
+    list.append(el("div", "blocked-empty", res?.reason || "暂时无法读取最近拦截的会话"));
+    return;
+  }
+  const chats = Array.isArray(res.chats) ? res.chats : [];
+  if (!chats.length) {
+    list.append(el("div", "blocked-empty", "暂无拦截记录"));
+    return;
+  }
+  for (const chat of chats) list.append(renderBlockedRow(chat));
+}
+
+async function refreshBlocked({ quiet = false } = {}) {
+  if (blockedBusy) return null;
+  blockedBusy = true;
+  try {
+    const res = await req("xhai.blocked.list", {});
+    if (!res || res.ok === false) {
+      if (!quiet) showToast(res?.error || "读取拦截记录失败", "error", 7000);
+      return res;
+    }
+    renderBlocked(res);
+    return res;
+  } finally {
+    blockedBusy = false;
+  }
+}
+
+async function addToWhitelist(chatKey) {
+  const res = await req("xhai.whitelist.add", { chatKey });
+  if (!res.ok) {
+    showToast(res.error || "加入白名单失败", "error", 8000);
+    await refreshBlocked({ quiet: true });
+    return;
+  }
+  if (res.config) fillForm(res.config);
+  applyStatus(res, { quiet: true });
+  await refreshBlocked({ quiet: true });
+  showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "已加入白名单", res.warning ? "info" : "ok", 6500);
+}
+
 function setActiveTab(tab, { persist = true } = {}) {
   if (!TAB_IDS.includes(tab)) tab = "overview";
   activeTab = tab;
@@ -400,6 +474,7 @@ function setActiveTab(tab, { persist = true } = {}) {
   }
   if (tab === "queue") void refreshTasks({ quiet: true });
   if (tab === "logs") void refreshLogs();
+  if (tab === "config") void refreshBlocked({ quiet: true });
 }
 
 function wireTabs() {
@@ -430,6 +505,7 @@ async function saveConfig({ silent = false } = {}) {
     applyStatus(res, { quiet: true });
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
+    if (activeTab === "config") void refreshBlocked({ quiet: true });
     if (!silent) {
       showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "配置已保存", res.warning ? "info" : "ok", 7000);
     }
@@ -462,6 +538,10 @@ async function init() {
   wire("refreshTasksBtn", async () => {
     const res = await refreshTasks();
     if (res && res.ok !== false) showToast("任务队列已刷新", "info", 1500);
+  });
+  wire("refreshBlockedBtn", async () => {
+    const res = await refreshBlocked();
+    if (res && res.ok !== false) showToast("拦截列表已刷新", "info", 1500);
   });
   wire("startBtn", async () => {
     const res = await req("xhai.bridge.start", {});
@@ -582,6 +662,11 @@ async function init() {
     if (document.hidden || activeTab !== "queue" || busy) return;
     void refreshTasks({ quiet: true });
   }, QUEUE_POLL_MS);
+
+  setInterval(() => {
+    if (document.hidden || activeTab !== "config" || busy || blockedBusy) return;
+    void refreshBlocked({ quiet: true });
+  }, 4000);
 }
 
 void init();

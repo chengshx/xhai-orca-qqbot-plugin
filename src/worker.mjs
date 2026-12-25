@@ -603,6 +603,97 @@ async function handleTasksList() {
   }
 }
 
+function emptyBlockedPayload(reason) {
+  return {
+    ok: true,
+    available: false,
+    reason: reason || "",
+    generatedAt: Date.now(),
+    chats: [],
+  };
+}
+
+async function handleBlockedList() {
+  const { config, secrets } = await readBundle();
+  if (!isConfigured(config, secrets)) {
+    return emptyBlockedPayload("请先在「配置」页完成机器人信息设置");
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.replyPort}/blocked-chats`, {
+      headers: { Authorization: `Bearer ${secrets.replyToken}` },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (res.status === 401) return emptyBlockedPayload("连接器令牌不一致，请在「概览」页点击重启连接器");
+    if (!res.ok) return emptyBlockedPayload(`读取拦截记录失败（HTTP ${res.status}）`);
+    const data = await res.json();
+    if (!data || !data.ok) return emptyBlockedPayload(data?.error || "读取拦截记录失败");
+    return { ok: true, available: true, reason: "", ...data };
+  } catch {
+    return emptyBlockedPayload(
+      bridgeChild ? "连接器正在启动或暂时无法连接，请稍后重试" : "连接器未运行，启动后可查看最近拦截会话",
+    );
+  }
+}
+
+async function refreshBridgeConfig(config, secrets) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.replyPort}/refresh-config`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${secrets.replyToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function handleWhitelistAdd(input) {
+  const chatKey = asString(input?.chatKey).trim();
+  const match = /^(c2c|group):(.+)$/.exec(chatKey);
+  if (!match || !match[2].trim() || /[\s,，;；*]/.test(match[2])) {
+    return { ok: false, error: "无效的会话标识，无法加入白名单" };
+  }
+  const chatType = match[1];
+  const openid = match[2].trim();
+  const { config: current, secrets } = await readBundle();
+  const next = normalizeConfig({ ...current });
+  if (chatType === "c2c") {
+    const ids = splitIds(next.allowedC2C);
+    if (!ids.includes(openid)) ids.push(openid);
+    next.allowedC2C = ids.join("\n");
+  } else {
+    const ids = splitIds(next.allowedGroups);
+    if (!ids.includes(openid)) ids.push(openid);
+    next.allowedGroups = ids.join("\n");
+  }
+  await saveConfig(next);
+  let warning = "";
+  let synced = false;
+  if (next.automationId) {
+    try {
+      await syncAutomation(next, { createIfMissing: false });
+      synced = true;
+      wlog(`已把拦截会话加入白名单并同步「QQ 消息」自动化：${chatKey}`);
+    } catch (e) {
+      warning = `白名单已保存，但同步「QQ 消息」自动化失败：${e.message}`;
+      wlog(warning);
+    }
+  } else {
+    warning = "白名单已保存，但还没有「QQ 消息」自动化";
+  }
+  const refreshed = synced ? await refreshBridgeConfig(next, secrets) : false;
+  await monitorOnce();
+  const status = await buildStatusPayload({ config: next, secrets });
+  const label = chatType === "c2c" ? "私聊" : "群聊";
+  let message;
+  if (!synced) message = `已加入${label}白名单，但同步自动化未成功`;
+  else if (refreshed) message = `已加入${label}白名单，立即生效`;
+  else if (bridgeChild) message = `已加入${label}白名单，连接器约 20 秒内自动生效`;
+  else message = `已加入${label}白名单，启动连接器后生效`;
+  return { ...status, ok: true, message, warning };
+}
+
 // ---------- 面板请求处理 ----------
 function asString(v, fallback = "") {
   return typeof v === "string" ? v : fallback;
@@ -796,6 +887,8 @@ export default async function activate(orca) {
   orca.panels.handle("xhai.bridge.restart", wrap(handleBridgeRestart));
   orca.panels.handle("xhai.logs.get", wrap(async () => logsPayload()));
   orca.panels.handle("xhai.tasks.list", wrap(handleTasksList));
+  orca.panels.handle("xhai.blocked.list", wrap(handleBlockedList));
+  orca.panels.handle("xhai.whitelist.add", wrap(handleWhitelistAdd));
 
   const { config, secrets } = await readBundle();
   // 确保 reply.mjs 与配置已写入数据目录

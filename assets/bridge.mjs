@@ -108,7 +108,7 @@ const SEEN_TTL_MS = 10 * 60 * 1000;
 const SEEN_MAX = 500;
 const GROUP_WINDOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CANCELLED_TTL_MS = 70 * 60 * 1000;
-const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {}, recentTasks: [] };
+const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {}, recentTasks: [], blockedChats: {} };
 function pruneState(now = Date.now()) {
   for (const [id, p] of Object.entries(state.pending)) {
     if (!p || now > (p.expires_at || 0)) delete state.pending[id];
@@ -141,6 +141,19 @@ function pruneState(now = Date.now()) {
   }
   if (!Array.isArray(state.recentTasks)) state.recentTasks = [];
   else if (state.recentTasks.length > 20) state.recentTasks = state.recentTasks.slice(0, 20);
+  if (!state.blockedChats || typeof state.blockedChats !== "object" || Array.isArray(state.blockedChats)) {
+    state.blockedChats = {};
+  }
+  const BLOCKED_CHAT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  for (const [key, entry] of Object.entries(state.blockedChats)) {
+    if (!entry || !entry.lastSeenAt || now - entry.lastSeenAt > BLOCKED_CHAT_TTL_MS) delete state.blockedChats[key];
+  }
+  const blockedEntries = Object.entries(state.blockedChats).sort(
+    (a, b) => (b[1]?.lastSeenAt || 0) - (a[1]?.lastSeenAt || 0),
+  );
+  if (blockedEntries.length > 30) {
+    state.blockedChats = Object.fromEntries(blockedEntries.slice(0, 30));
+  }
 }
 function loadState() {
   try {
@@ -155,6 +168,9 @@ function loadState() {
       if (saved.activeTasks && typeof saved.activeTasks === "object") state.activeTasks = saved.activeTasks;
       if (saved.cancelled && typeof saved.cancelled === "object") state.cancelled = saved.cancelled;
       if (Array.isArray(saved.recentTasks)) state.recentTasks = saved.recentTasks.slice(0, 20);
+      if (saved.blockedChats && typeof saved.blockedChats === "object" && !Array.isArray(saved.blockedChats)) {
+        state.blockedChats = saved.blockedChats;
+      }
     }
   } catch (e) {
     log("warn", `读取 state.json 失败，忽略：${e.message}`);
@@ -199,6 +215,77 @@ function recordRecent(task, status, startedAt = 0) {
     status,
   });
   state.recentTasks = list.slice(0, 20);
+}
+let blockedSaveTimer = null;
+function scheduleBlockedSave() {
+  if (blockedSaveTimer) return;
+  blockedSaveTimer = setTimeout(() => {
+    blockedSaveTimer = null;
+    saveState();
+  }, 1500);
+  if (blockedSaveTimer.unref) blockedSaveTimer.unref();
+}
+// 记录被白名单拦截的会话，供插件面板「最近拦截的会话」展示与一键加入白名单
+function recordBlockedChat(chatKey, info = {}) {
+  if (!chatKey) return;
+  const now = Date.now();
+  if (!state.blockedChats || typeof state.blockedChats !== "object" || Array.isArray(state.blockedChats)) {
+    state.blockedChats = {};
+  }
+  const prev = state.blockedChats[chatKey] || null;
+  const chatType = chatKey.startsWith("c2c:") ? "c2c" : "group";
+  const openid = String(info.target || chatIdFromKey(chatKey));
+  if (!openid) return;
+  state.blockedChats[chatKey] = {
+    chatKey,
+    chatType,
+    openid,
+    userOpenid: info.userOpenid || prev?.userOpenid || "",
+    userName: info.userName || prev?.userName || "",
+    content: truncate(String(info.content || ""), 80),
+    eventType: info.eventType || prev?.eventType || "",
+    wakeReason: info.wakeReason || prev?.wakeReason || "",
+    firstSeenAt: prev?.firstSeenAt || now,
+    lastSeenAt: now,
+    count: (prev?.count || 0) + 1,
+  };
+  const entries = Object.entries(state.blockedChats).sort(
+    (a, b) => (b[1]?.lastSeenAt || 0) - (a[1]?.lastSeenAt || 0),
+  );
+  if (entries.length > 30) state.blockedChats = Object.fromEntries(entries.slice(0, 30));
+  scheduleBlockedSave();
+}
+function buildBlockedChatsSnapshot() {
+  const now = Date.now();
+  const chats = Object.values(state.blockedChats || {})
+    .filter((c) => c && c.chatKey)
+    .map((c) => ({
+      chatKey: c.chatKey,
+      chatType: c.chatType === "c2c" ? "c2c" : "group",
+      chatLabel: c.chatType === "c2c" ? "私聊" : "群聊",
+      openid: c.openid || chatIdFromKey(c.chatKey),
+      openidShort: shortId(c.openid || chatIdFromKey(c.chatKey)),
+      userName: c.userName || "",
+      content: c.content || "",
+      count: c.count || 1,
+      firstSeenAt: c.firstSeenAt || 0,
+      lastSeenAt: c.lastSeenAt || 0,
+    }))
+    .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+    .slice(0, 30);
+  return { generatedAt: now, chats };
+}
+function pruneBlockedAllowedChats(allowedChatKeys) {
+  if (!Array.isArray(allowedChatKeys) || !state.blockedChats) return;
+  const allowed = new Set(allowedChatKeys);
+  let changed = false;
+  for (const key of Object.keys(state.blockedChats)) {
+    if (allowed.has(key)) {
+      delete state.blockedChats[key];
+      changed = true;
+    }
+  }
+  if (changed) saveState();
 }
 
 // ---------- 小工具 ----------
@@ -381,6 +468,7 @@ function applyRuntimeCfg(next) {
   if (sig === runtimeCfgSignature) return;
   runtimeCfg = next;
   runtimeCfgSignature = sig;
+  pruneBlockedAllowedChats(next.allowedChatKeys);
   log(
     "info",
     `已加载「QQ 消息」卡片配置：唤醒词=${next.wakeKeywords.length ? next.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${next.wakeWindowMinutes} 分钟；白名单会话=${next.allowedChatKeys ? `${next.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}`,
@@ -638,14 +726,6 @@ async function handleMessage(chatType, d, opts = {}) {
     log("warn", `事件缺少 msg_id 或 openid，忽略（${chatType}）`);
     return;
   }
-  if (!isChatAllowed(chatKey)) {
-    log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
-    return;
-  }
-  if (state.seen[msgId]) {
-    log("info", `忽略重复的 QQ ${chatType} 事件：msg_id=${msgId}`);
-    return;
-  }
 
   const userName = String(opts.userName ?? d?.author?.member_nickname ?? d?.author?.username ?? "");
   const wakeReason = opts.wakeReason || (chatType === "c2c" ? "direct" : "mention");
@@ -659,6 +739,16 @@ async function handleMessage(chatType, d, opts = {}) {
     content = `${content}${content ? "\n" : ""}[附件: ${names}]`.trim();
   }
   if (!content) content = "(空消息)";
+
+  if (!isChatAllowed(chatKey)) {
+    recordBlockedChat(chatKey, { target, userOpenid, userName, content, eventType, wakeReason });
+    log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
+    return;
+  }
+  if (state.seen[msgId]) {
+    log("info", `忽略重复的 QQ ${chatType} 事件：msg_id=${msgId}`);
+    return;
+  }
 
   const queueCmd = detectQueueCommand(content);
   if (queueCmd) {
@@ -1350,7 +1440,18 @@ async function handleGroupFullMessage(d) {
   const author = d?.author || {};
   if (author.bot === true) return;
   const chatKey = `group:${groupOpenid}`;
+  const userOpenid = String(author.member_openid || "");
+  const userName = String(author.member_nickname || author.username || "");
+  const content = formatIncomingContent(d);
   if (!isChatAllowed(chatKey)) {
+    recordBlockedChat(chatKey, {
+      target: groupOpenid,
+      userOpenid,
+      userName,
+      content: content || "(空消息)",
+      eventType: "GROUP_MESSAGE_CREATE",
+      wakeReason: "",
+    });
     log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
     return;
   }
@@ -1358,9 +1459,6 @@ async function handleGroupFullMessage(d) {
     log("debug", `忽略重复的群消息：msg_id=${msgId}`);
     return;
   }
-  const userOpenid = String(author.member_openid || "");
-  const userName = String(author.member_nickname || author.username || "");
-  const content = formatIncomingContent(d);
 
   const queueCmd = detectQueueCommand(content);
   if (queueCmd) {
@@ -1657,6 +1755,20 @@ const server = http.createServer(async (req, res) => {
       const snapshot = await buildTasksSnapshot();
       return send(200, { ok: true, ...snapshot });
     }
+    if (req.method === "GET" && urlPath === "/blocked-chats") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      return send(200, { ok: true, ...buildBlockedChatsSnapshot() });
+    }
+    if (req.method === "POST" && urlPath === "/refresh-config") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      await refreshRuntimeConfig();
+      return send(200, {
+        ok: true,
+        allowed_chats: Array.isArray(runtimeCfg.allowedChatKeys) ? runtimeCfg.allowedChatKeys.length : null,
+      });
+    }
     if (req.method !== "POST" || (urlPath !== "/reply" && urlPath !== "/send")) {
       return send(404, { ok: false, error: "not found" });
     }
@@ -1921,11 +2033,22 @@ server.on("error", (e) => {
   log("error", `本地回复接口启动失败（端口 ${cfg.replyPort}）：${e.message}`);
   process.exit(1);
 });
-server.listen(cfg.replyPort, "127.0.0.1", () => {
+server.listen(cfg.replyPort, "127.0.0.1", async () => {
   log("info", "QQBot 连接器启动（只对接 QQ 官方机器人）");
   log("info", `本地回复接口已监听 127.0.0.1:${cfg.replyPort}`);
   log("info", "允许的私聊/群由 Orca「QQ 消息」卡片的 Only when 过滤条件（body.chat_key in ...）控制");
-  refreshRuntimeConfig();
+  // 先等待首次读取「QQ 消息」卡片配置（最多 2 秒），避免启动瞬间绕过白名单
+  try {
+    await Promise.race([
+      refreshRuntimeConfig(),
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, 2000);
+        if (t.unref) t.unref();
+      }),
+    ]);
+  } catch {
+    /* ignore */
+  }
   setInterval(refreshRuntimeConfig, 20000).unref();
   if (state.activeTasks || state.queues) {
     try {

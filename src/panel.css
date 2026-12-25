@@ -698,3 +698,81 @@ textarea {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
+
+/* ---------- 最近拦截的会话 ---------- */
+.blocked-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.blocked-empty {
+  color: var(--orca-muted-foreground);
+  font-size: 11px;
+  padding: 2px 0;
+}
+
+.blocked-row {
+  background: var(--orca-background);
+  border: 1px solid var(--orca-border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+}
+
+.blocked-head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.blocked-name {
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blocked-count {
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+}
+
+.blocked-time {
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+  margin-left: auto;
+}
+
+.blocked-content {
+  color: var(--orca-foreground);
+  display: -webkit-box;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.blocked-foot {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.blocked-id {
+  color: var(--orca-muted-foreground);
+  font-family: var(--orca-font-mono, ui-monospace, Consolas, monospace);
+  font-size: 9px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
