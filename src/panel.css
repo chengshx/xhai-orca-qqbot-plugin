@@ -1608,3 +1608,233 @@ label.check input[type="checkbox"]:focus-visible {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ============================================================
+   v0.5.1 — status hero card & blue links
+   ============================================================ */
+.linklike {
+  color: #3b82f6;
+  font-weight: 600;
+  text-decoration-color: color-mix(in srgb, #3b82f6 55%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2.5px;
+}
+
+.linklike:hover {
+  color: #60a5fa;
+  text-decoration-color: currentColor;
+  filter: none;
+}
+
+#statusCard.status-card {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--st-color, var(--orca-primary)) 8%, var(--orca-card)),
+    var(--orca-card) 56%
+  );
+  border-color: color-mix(in srgb, var(--st-color, var(--orca-border)) 20%, var(--orca-border));
+  gap: 10px;
+  overflow: hidden;
+  position: relative;
+  transition: border-color 0.3s var(--x-ease), background 0.3s var(--x-ease);
+}
+
+#statusCard.is-online {
+  --st-color: #22c55e;
+}
+
+#statusCard.is-connecting {
+  --st-color: #f59e0b;
+}
+
+#statusCard.is-error {
+  --st-color: #ef4444;
+}
+
+#statusCard.is-offline {
+  --st-color: #94a3b8;
+}
+
+#statusCard.is-idle {
+  --st-color: var(--orca-primary);
+}
+
+.status-hero {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.status-emblem {
+  align-items: center;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--st-color, var(--orca-primary)) 26%, transparent),
+    color-mix(in srgb, var(--st-color, var(--orca-primary)) 8%, transparent)
+  );
+  border: 1px solid color-mix(in srgb, var(--st-color, var(--orca-primary)) 34%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-color, var(--orca-primary)) 8%, transparent);
+  color: var(--st-color, var(--orca-primary));
+  display: grid;
+  flex: none;
+  height: 44px;
+  justify-items: center;
+  position: relative;
+  width: 44px;
+}
+
+.status-emblem::after {
+  border: 1px solid color-mix(in srgb, var(--st-color, var(--orca-primary)) 42%, transparent);
+  border-radius: 18px;
+  content: "";
+  inset: -4px;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+}
+
+#statusCard.is-online .status-emblem::after {
+  animation: emblem-pulse 2.6s ease-out infinite;
+}
+
+#statusCard.is-connecting .status-emblem::after {
+  animation: emblem-pulse 1.2s ease-out infinite;
+}
+
+@keyframes emblem-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.96);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.12);
+  }
+}
+
+.status-hero-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.status-kicker {
+  color: var(--orca-muted-foreground);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.status-title {
+  color: var(--orca-foreground);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-subtitle {
+  line-height: 1.4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.status-hero > .btn {
+  align-self: flex-start;
+  flex: none;
+}
+
+.status-kpis {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.status-kpi {
+  background: color-mix(in srgb, var(--orca-muted) 46%, transparent);
+  border: 1px solid color-mix(in srgb, var(--orca-border) 65%, transparent);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  transition: transform 0.18s var(--x-ease), border-color 0.18s var(--x-ease), background-color 0.18s var(--x-ease);
+}
+
+.status-kpi:hover {
+  background: color-mix(in srgb, var(--orca-muted) 64%, transparent);
+  border-color: color-mix(in srgb, var(--st-color, var(--orca-primary)) 30%, var(--orca-border));
+  transform: translateY(-1px);
+}
+
+.status-kpi .k {
+  color: var(--orca-muted-foreground);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.status-kpi .v {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-kpi .v.ok {
+  color: #22c55e;
+}
+
+.status-kpi .v.warn {
+  color: #f59e0b;
+}
+
+.status-kpi .v.off {
+  color: var(--orca-muted-foreground);
+}
+
+.status-details {
+  border-top: 1px dashed color-mix(in srgb, var(--orca-border) 80%, transparent);
+  display: grid;
+  gap: 7px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding-top: 8px;
+}
+
+.status-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.status-detail .k {
+  color: var(--orca-muted-foreground);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.status-detail .v {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-actions {
+  padding-top: 1px;
+}

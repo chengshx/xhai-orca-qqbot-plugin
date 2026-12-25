@@ -197,16 +197,16 @@ function collectForm() {
   return out;
 }
 
-function statusItem(label, value) {
+function statusDetail(label, value, title) {
   const wrap = document.createElement("div");
-  wrap.className = "status-item";
+  wrap.className = "status-detail";
   const k = document.createElement("span");
   k.className = "k";
   k.textContent = label;
   const v = document.createElement("span");
   v.className = "v";
   v.textContent = value;
-  v.title = value;
+  v.title = title || value;
   wrap.append(k, v);
   return wrap;
 }
@@ -240,16 +240,71 @@ function applyStatus(res, { quiet = false } = {}) {
     badge.className = "badge neutral";
   }
 
-  const grid = $("statusGrid");
-  grid.replaceChildren(
-    statusItem("桥接进程", st.running ? "运行中" : "未运行"),
-    statusItem("QQ 网关", st.wsConnected ? "已连接" : "未连接"),
-    statusItem("QQ 机器人", st.botUsername || "—"),
-    statusItem("任务队列", `执行/等待 ${st.queuesActive ?? 0} · 待处理 ${st.queuesWaiting ?? 0}`),
-    statusItem("QQ 消息自动化", cfg.automationId ? `已创建 (${String(cfg.automationId).slice(0, 8)}…)` : "未创建"),
-    statusItem("配置完整度", st.missing && st.missing.length ? `还缺 ${st.missing.length} 项` : "已完整"),
-    statusItem("Orca CLI", st.orcaExe ? "已检测到" : "未找到"),
-    statusItem("本地回复端口", String(cfg.replyPort || "—")),
+  let stateClass = "is-idle";
+  let heroTitle = "未完成配置";
+  let heroSubtitle = "按「快速开始」完成 4 步配置";
+  let bridgeText = "未运行";
+  let bridgeTone = "off";
+  let gatewayText = "未连接";
+  let gatewayTone = "off";
+  if (!st.configured) {
+    // 保持默认未配置状态
+  } else if (st.wsConnected) {
+    stateClass = "is-online";
+    heroTitle = st.botUsername || "已连接";
+    heroSubtitle = `QQ 网关已连接 · 本地端口 ${cfg.replyPort || "—"}`;
+    bridgeText = "运行中";
+    bridgeTone = "ok";
+    gatewayText = "已连接";
+    gatewayTone = "ok";
+  } else if (st.running) {
+    stateClass = "is-connecting";
+    heroTitle = "连接中…";
+    heroSubtitle = "正在连接 QQ 网关，请稍候";
+    bridgeText = "运行中";
+    bridgeTone = "ok";
+    gatewayText = "连接中";
+    gatewayTone = "warn";
+  } else if (st.lastError) {
+    stateClass = "is-error";
+    heroTitle = "连接异常";
+    heroSubtitle = st.lastError;
+  } else {
+    stateClass = "is-offline";
+    heroTitle = "已停止";
+    heroSubtitle = "连接器未运行，点「启动」开始";
+  }
+  const statusCard = $("statusCard");
+  if (statusCard) {
+    statusCard.classList.remove("is-online", "is-connecting", "is-error", "is-offline", "is-idle");
+    statusCard.classList.add(stateClass);
+  }
+  $("statusTitle").textContent = heroTitle;
+  $("statusSubtitle").textContent = heroSubtitle;
+  $("statusSubtitle").title = heroSubtitle;
+
+  const setKpi = (id, text, tone) => {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = text;
+    node.title = text;
+    node.className = tone ? `v ${tone}` : "v";
+  };
+  setKpi("kpiBridge", bridgeText, bridgeTone);
+  setKpi("kpiGateway", gatewayText, gatewayTone);
+  const activeQueue = Number(st.queuesActive) || 0;
+  const waitingQueue = Number(st.queuesWaiting) || 0;
+  setKpi("kpiQueue", `执行${activeQueue}/待处理${waitingQueue}`, activeQueue + waitingQueue > 0 ? "warn" : "");
+  const queueKpi = $("kpiQueue");
+  if (queueKpi) queueKpi.title = `执行 ${activeQueue} · 待处理 ${waitingQueue}`;
+
+  $("statusDetails").replaceChildren(
+    statusDetail("QQ 机器人", st.botUsername || "—"),
+    statusDetail("QQ 消息自动化", cfg.automationId ? `已创建 · ${String(cfg.automationId).slice(0, 8)}…` : "未创建", cfg.automationId || ""),
+    statusDetail("配置完整度", st.missing && st.missing.length ? `还缺 ${st.missing.length} 项` : "已完整"),
+    statusDetail("Orca CLI", st.orcaExe ? "已检测到" : "未找到", st.orcaExe || ""),
+    statusDetail("本地回复端口", String(cfg.replyPort || "—")),
+    statusDetail("数据目录", st.dataDir || "—", st.dataDir || ""),
   );
 
   const missingHint = $("missingHint");
