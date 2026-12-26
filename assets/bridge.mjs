@@ -2023,11 +2023,27 @@ let lastSeq = 0;
 async function refreshBotProfile() {
   try {
     const data = await qqApi("GET", "/users/@me");
-    if (data && typeof data === "object") {
-      if (data.avatar) botAvatar = String(data.avatar);
-      if (data.username) botUsername = String(data.username);
-      log("info", `已获取机器人资料：${botUsername || "unknown"}${botAvatar ? "（含头像）" : "（无头像字段）"}`);
+    if (!data || typeof data !== "object") return;
+    if (data.username) botUsername = String(data.username);
+    if (data.avatar) {
+      // Orca HTML 面板的 CSP 只允许 img-src 'self' data:，远程图片会被拦截；
+      // 这里把头像下载为 data URL（s=100 约 5KB）再交给面板展示。
+      const avatarUrl = String(data.avatar)
+        .replace(/^http:\/\//i, "https://")
+        .replace(/([?&])s=\d+/, "$1s=100");
+      try {
+        const res = await fetch(avatarUrl, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (!buf.length) throw new Error("empty image");
+        if (buf.length > 512 * 1024) throw new Error("image too large");
+        const contentType = (res.headers.get("content-type") || "image/jpeg").split(";")[0].trim() || "image/jpeg";
+        botAvatar = `data:${contentType};base64,${buf.toString("base64")}`;
+      } catch (e) {
+        log("warn", `下载机器人头像失败：${e.message}`);
+      }
     }
+    log("info", `已获取机器人资料：${botUsername || "unknown"}${botAvatar ? "（含头像）" : "（无头像）"}`);
   } catch (e) {
     log("warn", `获取机器人资料失败（头像稍后重试）：${e.message}`);
   }
