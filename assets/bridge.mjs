@@ -8,6 +8,19 @@ import path from "node:path";
 import http from "node:http";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  analyzeMessage,
+  detectLocalCommand,
+  isRealGroupWakeReason,
+  matchWakeKeyword,
+  resolveGroupWakeReason,
+  stripWakeKeywords,
+} from "./matching.mjs";
+import {
+  DEFAULT_LOCAL_COMMANDS,
+  createInitialRuntimeConfig,
+  runtimeCfgFromPrompt,
+} from "./runtime-config.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -402,8 +415,6 @@ async function resolveGatewayUrl() {
 }
 
 // ---------- 卡片配置（Orca「QQ 消息」自动化 prompt 里的 [qqbot-config] 块） ----------
-const DEFAULT_WAKE_KEYWORDS = ["小助理", "程少的小助理"];
-const DEFAULT_WAKE_WINDOW_MINUTES = 10;
 const PHRASE_DEFAULTS = {
   ack_immediate: ["收到，我这就去处理，弄好了回复你～"],
   ack_queued: ["收到，前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
@@ -421,103 +432,14 @@ const PHRASE_DEFAULTS = {
   task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
   task_reply_missing: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"],
   help_title: ["📖 可用固定指令"],
-  help_footer: ["私聊直接发送指令；群聊需 @我（开启全量消息后也可直接发送指令词）；仅白名单会话生效。"],
+  help_footer: ["私聊直接发送指令；群聊需 @我，或开启全量消息后发送唤醒词 + 指令；仅白名单会话生效。"],
 };
-const DEFAULT_LOCAL_COMMANDS = [
-  { trigger: "查看队列,队列状态,队列", action: "queue", replies: [], description: "查看当前会话的任务队列", enabled: true },
-  { trigger: "任务进度,进度", action: "progress", replies: [], description: "查看当前会话的任务进度与最近完成", enabled: true },
-  { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队的任务（可加序号：取消排队 2）", enabled: true },
-  { trigger: "帮助,指令", action: "help", replies: [], description: "查看可用固定指令", enabled: true },
-];
-const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "help", "text"]);
-function defaultRuntimeCommands() {
-  return DEFAULT_LOCAL_COMMANDS.map((c) => ({ ...c, replies: [...c.replies] }));
-}
-function sanitizeRuntimeCommands(raw) {
-  if (!Array.isArray(raw)) return defaultRuntimeCommands();
-  const out = [];
-  for (const item of raw.slice(0, 30)) {
-    if (!item || typeof item !== "object") continue;
-    out.push({
-      trigger: String(item.trigger || "").trim(),
-      action: RUNTIME_ACTIONS.has(item.action) ? item.action : "text",
-      replies: Array.isArray(item.replies) ? item.replies.map((r) => String(r ?? "")).filter(Boolean) : [],
-      description: String(item.description || "").trim(),
-      enabled: item.enabled !== false,
-    });
-  }
-  return out;
-}
-function sanitizeRuntimePhrases(raw) {
-  const out = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [key, val] of Object.entries(raw)) {
-    if (!Array.isArray(val)) continue;
-    const list = val.map((x) => String(x ?? "").trim()).filter(Boolean);
-    if (list.length) out[key] = list;
-  }
-  return out;
-}
-function decodePromptJson(map, key) {
-  if (!map || !map[key]) return null;
-  try {
-    return JSON.parse(Buffer.from(map[key], "base64").toString("utf8"));
-  } catch {
-    return null;
-  }
-}
-const DEFAULT_RUNTIME_CFG = {
-  wakeKeywords: [...DEFAULT_WAKE_KEYWORDS],
-  wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES,
-  allowedChatKeys: null,
-  commands: defaultRuntimeCommands(),
-  phrases: {},
-};
-let runtimeCfg = {
-  wakeKeywords: [...DEFAULT_WAKE_KEYWORDS],
-  wakeWindowMinutes: DEFAULT_WAKE_WINDOW_MINUTES,
-  allowedChatKeys: null,
-  commands: defaultRuntimeCommands(),
-  phrases: {},
-};
+// 启动时 fail closed：未成功读取到卡片配置前不启用硬编码默认唤醒词，续聊窗口也从 0 开始
+let runtimeCfg = createInitialRuntimeConfig();
 let runtimeCfgSignature = "";
 let runtimeCfgLoading = false;
 let runtimeCfgWarnedAt = 0;
 
-function parsePromptConfig(prompt) {
-  const block = /\[qqbot-config\]([\s\S]*?)\[\/qqbot-config\]/.exec(String(prompt || ""));
-  if (!block) return null;
-  const out = {};
-  for (const line of block[1].split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
-  }
-  return out;
-}
-function runtimeCfgFromPrompt(prompt) {
-  const map = parsePromptConfig(prompt);
-  if (!map) return null;
-  const wakeKeywords =
-    map.wakeKeywords !== undefined
-      ? map.wakeKeywords
-          .split(/[,，、]/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [...DEFAULT_WAKE_KEYWORDS];
-  let wakeWindowMinutes = DEFAULT_WAKE_WINDOW_MINUTES;
-  if (map.wakeWindowMinutes !== undefined) {
-    const n = Number(map.wakeWindowMinutes);
-    if (Number.isFinite(n) && n >= 0 && n <= 1440) wakeWindowMinutes = n;
-  }
-  const rawCommands = decodePromptJson(map, "commandsBase64");
-  const rawPhrases = decodePromptJson(map, "phrasesBase64");
-  const commands = rawCommands === null ? defaultRuntimeCommands() : sanitizeRuntimeCommands(rawCommands);
-  const phrases = sanitizeRuntimePhrases(rawPhrases);
-  return { wakeKeywords, wakeWindowMinutes, commands, phrases };
-}
 function parseAllowedChatKeys(automation) {
   const on = Array.isArray(automation?.on) ? automation.on : [];
   const keys = new Set();
@@ -570,7 +492,10 @@ function refreshRuntimeConfig() {
           if (!data?.ok) throw new Error(data?.error?.message || "orca automations show 失败");
           const automation = data?.result?.automation || {};
           const prompt = automation.prompt || "";
-          const promptCfg = runtimeCfgFromPrompt(prompt);
+          const promptCfg = runtimeCfgFromPrompt(prompt, {
+            wakeKeywords: runtimeCfg.wakeKeywords,
+            wakeWindowMinutes: runtimeCfg.wakeWindowMinutes,
+          });
           const allowedChatKeys = parseAllowedChatKeys(automation);
           if (!promptCfg) {
             if (Date.now() - runtimeCfgWarnedAt > 5 * 60 * 1000) {
@@ -617,24 +542,9 @@ function buildContextText(chatKey, opts = {}) {
     .join("\n");
   return text.length > 3500 ? text.slice(-3500) : text;
 }
-function formatIncomingContent(d) {
-  let content = String(d?.content ?? "");
-  const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
-  for (const m of mentions) {
-    if (!m) continue;
-    if (m.scope === "all") {
-      content = content.split("<@all>").join("@全体成员");
-      continue;
-    }
-    const id = m.member_openid || m.id;
-    if (id) content = content.split(`<@${id}>`).join(`@${m.member_nickname || m.username || "成员"}`);
-  }
-  return content.replace(/<@!?[^>]*>/g, "").trim();
-}
-function matchWakeKeyword(text) {
-  const lower = String(text || "").toLowerCase();
-  if (!lower) return false;
-  return (runtimeCfg.wakeKeywords || []).some((k) => k && lower.includes(String(k).toLowerCase()));
+// 基于当前已加载的运行时配置做唤醒词匹配：返回实际命中的关键词或 null
+function findWakeKeyword(text) {
+  return matchWakeKeyword(text, runtimeCfg.wakeKeywords || []);
 }
 const FOLLOWUP_ACK_RE = /^(哈+|嘿+|嘻+|呵+|嗯+|哦+|噢+|好的?|收到|明白|了解|行|可以|谢谢|感谢|辛苦了|ok+|okay|👍|🙏|\[?(?:表情|图片|动画表情)\]?)$/i;
 function shouldSkipFollowup(text) {
@@ -642,17 +552,6 @@ function shouldSkipFollowup(text) {
     .trim()
     .replace(/[。！？!?.,，~～…\s]+$/g, "");
   return !clean || FOLLOWUP_ACK_RE.test(clean);
-}
-function escapeRegExp(text) {
-  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-function stripWakeKeywords(text) {
-  let s = String(text || "");
-  for (const k of runtimeCfg.wakeKeywords || []) {
-    if (!k) continue;
-    s = s.replace(new RegExp(escapeRegExp(k), "gi"), " ");
-  }
-  return s.replace(/\s+/g, " ").trim();
 }
 // ---------- 消息分类：任务型（进队列+ack） vs 闲聊/简单问答（即时通道） ----------
 const CHAT_ONLY_RE = /^(你好|您好|哈喽|嗨|hi|hello|在吗|在不在|在么|在嘛|早|早上好|上午好|中午好|下午好|晚上好|晚安|谢谢|多谢|感谢|辛苦|辛苦了|哈哈+|嘿嘿+|嘻嘻+|嗯+|哦+|噢+|好的?|好滴|收到|明白|了解|ok|okay|行|可以|没问题|你是谁|你叫什么(名字)?|你(会|能)(帮我)?(做|干)?(点)?(什么|啥)|你好吗|最近怎么样|在干嘛|测试|test)$/i;
@@ -715,9 +614,7 @@ const TASK_WORDS = [
   "提醒我",
 ];
 function classifyMessage(text) {
-  const clean = stripWakeKeywords(text)
-    .replace(/^(@\S+\s*)+/, "")
-    .trim();
+  const clean = stripWakeKeywords(text, runtimeCfg.wakeKeywords || []).trim();
   const bare = clean.replace(/[\s,，。.!！?？~～、]+$/g, "").trim();
   if (!bare) return { lane: "chat", reason: "empty" };
   if (CHAT_ONLY_RE.test(bare)) return { lane: "chat", reason: "chat phrase" };
@@ -726,13 +623,6 @@ function classifyMessage(text) {
   if (hit) return { lane: "task", reason: `task word:${hit}` };
   if (clean.length > 15) return { lane: "task", reason: "long message" };
   return { lane: "chat", reason: "short non-task" };
-}
-function normalizeCommandText(text) {
-  return stripWakeKeywords(text)
-    .replace(/^(@\S+\s*)+/, "")
-    .replace(/^[\s,，、:：]+/, "")
-    .replace(/[\s,，。.!！?？~～]+$/g, "")
-    .trim();
 }
 function applyTemplateVars(template, vars = {}) {
   return String(template ?? "").replace(/\{(\w+)\}/g, (match, key) => {
@@ -753,28 +643,6 @@ function pickPhrase(category, vars = {}) {
 function getEnabledLocalCommands() {
   const list = Array.isArray(runtimeCfg.commands) ? runtimeCfg.commands : DEFAULT_LOCAL_COMMANDS;
   return list.filter((cmd) => cmd && cmd.enabled !== false && String(cmd.trigger || "").trim());
-}
-function detectLocalCommand(text) {
-  const cmdText = normalizeCommandText(text);
-  if (!cmdText) return null;
-  const lower = cmdText.toLowerCase();
-  for (const cmd of getEnabledLocalCommands()) {
-    const triggers = String(cmd.trigger || "")
-      .split(/[,，、]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const trigger of triggers) {
-      const t = trigger.toLowerCase();
-      if (!t) continue;
-      if (cmd.action === "cancel") {
-        const m = new RegExp(`^${escapeRegExp(t)}(?:\\s*第?\\s*(\\d+)\\s*条?)?$`).exec(lower);
-        if (m) return { action: "cancel", index: m[1] ? Number(m[1]) : null, command: cmd };
-      } else if (lower === t) {
-        return { action: cmd.action || "text", command: cmd };
-      }
-    }
-  }
-  return null;
 }
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -839,12 +707,21 @@ async function handleMessage(chatType, d, opts = {}) {
   const wakeReason = opts.wakeReason || (chatType === "c2c" ? "direct" : "mention");
   const eventType =
     opts.eventType || (chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE");
+  const analysis =
+    opts.analysis ||
+    analyzeMessage(d, {
+      // GROUP_AT_MESSAGE_CREATE 事件本身即表示 @ 机器人
+      forceSelfMention: chatType === "group" && eventType === "GROUP_AT_MESSAGE_CREATE",
+    });
 
-  let content = opts.content !== undefined ? String(opts.content) : formatIncomingContent(d);
+  let content = opts.content !== undefined ? String(opts.content) : analysis.displayContent;
+  let matchText = opts.matchText !== undefined ? String(opts.matchText) : analysis.matchText;
   const attachments = Array.isArray(d?.attachments) ? d.attachments : [];
   if (attachments.length) {
     const names = attachments.map((a) => a?.filename || a?.content_type || "未命名附件").join("、");
-    content = `${content}${content ? "\n" : ""}[附件: ${names}]`.trim();
+    const suffix = `[附件: ${names}]`;
+    content = `${content}${content ? "\n" : ""}${suffix}`.trim();
+    matchText = `${matchText}${matchText ? "\n" : ""}${suffix}`.trim();
   }
   if (!content) content = "(空消息)";
 
@@ -858,13 +735,29 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  const localCmd = detectLocalCommand(content);
-  if (localCmd) {
-    state.seen[msgId] = Date.now();
-    pruneState();
-    saveState();
-    await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
-    return;
+  if (!opts.localCommandChecked) {
+    const localCmd = detectLocalCommand(analysis, {
+      commands: runtimeCfg.commands,
+      wakeKeywords: runtimeCfg.wakeKeywords || [],
+      requireWake: false,
+    });
+    if (localCmd) {
+      const now = Date.now();
+      state.seen[msgId] = now;
+      if (
+        chatType === "group" &&
+        (wakeReason === "mention" ||
+          wakeReason === "keyword" ||
+          analysis.selfMentioned ||
+          Boolean(findWakeKeyword(analysis.matchText)))
+      ) {
+        state.groupWindows[groupOpenid] = now;
+      }
+      pruneState(now);
+      saveState();
+      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
+      return;
+    }
   }
 
   const norm = {
@@ -880,7 +773,7 @@ async function handleMessage(chatType, d, opts = {}) {
     content,
     timestamp: d?.timestamp ? String(d.timestamp) : new Date().toISOString(),
   };
-  const classification = classifyMessage(content);
+  const classification = classifyMessage(matchText);
   if (classification.lane === "task") {
     await enqueueTask(norm, classification);
   } else {
@@ -954,7 +847,10 @@ async function dispatchImmediate(norm, classification) {
     log("info", `Orca 过滤器忽略（chat_key=${norm.chatKey} 不在「QQ 消息」卡片允许列表）：msg_id=${norm.msgId}`);
     return;
   }
-  if (norm.chatType === "group") state.groupWindows[norm.groupOpenid] = Date.now();
+  // 只有真实唤醒（mention/keyword）才刷新续聊窗口；followup 不续期
+  if (norm.chatType === "group" && isRealGroupWakeReason(norm.wakeReason)) {
+    state.groupWindows[norm.groupOpenid] = Date.now();
+  }
   pruneState();
   saveState();
   log("info", `已转发到 Orca：msg_id=${norm.msgId} chat_key=${norm.chatKey} 通道=chat`);
@@ -1554,7 +1450,9 @@ async function dispatchNext(chatKey) {
   if (active && active.task?.msgId === task.msgId) {
     active.callId = result.callId || "";
     active.status = result.status || "queued";
-    if (chatKey.startsWith("group:")) state.groupWindows[task.target] = Date.now();
+    if (chatKey.startsWith("group:") && isRealGroupWakeReason(task.wakeReason)) {
+      state.groupWindows[task.target] = Date.now();
+    }
     pruneState();
     saveState();
   }
@@ -1670,7 +1568,8 @@ async function handleGroupFullMessage(d) {
   const chatKey = `group:${groupOpenid}`;
   const userOpenid = String(author.member_openid || "");
   const userName = String(author.member_nickname || author.username || "");
-  const content = formatIncomingContent(d);
+  const analysis = analyzeMessage(d);
+  const content = analysis.displayContent;
   if (!isChatAllowed(chatKey)) {
     recordBlockedChat(chatKey, {
       target: groupOpenid,
@@ -1688,33 +1587,54 @@ async function handleGroupFullMessage(d) {
     return;
   }
 
-  const localCmd = detectLocalCommand(content);
-  if (localCmd) {
-    state.seen[msgId] = Date.now();
-    pruneState();
-    saveState();
-    await handleLocalCommand(localCmd, {
-      chatType: "group",
-      target: groupOpenid,
-      chatKey,
-      msgId,
-      userOpenid,
-      userName,
-    });
-    return;
-  }
-
-  const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
-  const mentioned = mentions.some((m) => m && m.is_you === true);
-  const keyword = matchWakeKeyword(content);
   const now = Date.now();
+  const selfMentioned = analysis.selfMentioned;
+  const matchedKeyword = findWakeKeyword(analysis.matchText);
+  const keyword = Boolean(matchedKeyword);
+  if (matchedKeyword) {
+    log(
+      "info",
+      `群消息命中唤醒词「${matchedKeyword}」：msg_id=${msgId} group_openid=${groupOpenid}${selfMentioned ? "（同时 @ 机器人）" : ""}`,
+    );
+  }
   const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
   const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
-  const inWindow = windowMs > 0 && lastActive > 0 && now - lastActive <= windowMs;
-  const wakeReason = mentioned ? "mention" : keyword ? "keyword" : inWindow ? "followup" : "";
+  const wakeReason = resolveGroupWakeReason({
+    selfMentioned,
+    keywordMatched: keyword,
+    mentionedOther: analysis.mentionedOther,
+    lastWakeAt: lastActive,
+    now,
+    windowMs,
+  });
   const hasAttachments = Array.isArray(d?.attachments) && d.attachments.length > 0;
 
-  if (!wakeReason || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(content))) {
+  // 群全量消息中的本地固定指令：仅 @机器人 或命中唤醒词时触发，
+  // 且只使用剔除 mention 占位后的用户自写正文（@张三 不会触发「帮助」「查看队列」等）。
+  if (selfMentioned || keyword) {
+    const localCmd = detectLocalCommand(analysis, {
+      commands: runtimeCfg.commands,
+      wakeKeywords: runtimeCfg.wakeKeywords || [],
+      requireWake: true,
+    });
+    if (localCmd) {
+      state.seen[msgId] = now;
+      if (isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
+      pruneState(now);
+      saveState();
+      await handleLocalCommand(localCmd, {
+        chatType: "group",
+        target: groupOpenid,
+        chatKey,
+        msgId,
+        userOpenid,
+        userName,
+      });
+      return;
+    }
+  }
+
+  if (!wakeReason || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(analysis.matchText))) {
     appendContext(chatKey, {
       role: "user",
       text: truncate(content || "(空消息)", 1000),
@@ -1733,7 +1653,10 @@ async function handleGroupFullMessage(d) {
     eventType: "GROUP_MESSAGE_CREATE",
     wakeReason,
     content,
+    matchText: analysis.matchText,
     userName,
+    analysis,
+    localCommandChecked: true,
   });
 }
 

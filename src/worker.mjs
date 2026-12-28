@@ -6,6 +6,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
+import {
+  collectCommandTriggers,
+  parseWakeKeywordList,
+  splitTriggerList,
+  validateWakeKeywords,
+} from "../assets/matching.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STORAGE_KEY = "config";
@@ -48,7 +54,7 @@ const PHRASE_DEFS = [
   { id: "task_failed", label: "任务通知 · 失败", placeholders: "", defaults: ["不好意思，这条没处理成功，稍后再发我试试吧～"] },
   { id: "task_reply_missing", label: "任务通知 · 回复未发出", placeholders: "", defaults: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"] },
   { id: "help_title", label: "指令帮助 · 标题", placeholders: "", defaults: ["📖 可用固定指令"] },
-  { id: "help_footer", label: "指令帮助 · 底部说明", placeholders: "", defaults: ["私聊直接发送指令；群聊需 @我（开启全量消息后也可直接发送指令词）；仅白名单会话生效。"] },
+  { id: "help_footer", label: "指令帮助 · 底部说明", placeholders: "", defaults: ["私聊直接发送指令；群聊需 @我，或开启全量消息后发送唤醒词 + 指令；仅白名单会话生效。"] },
 ];
 
 const PERSONALIZE_ACTIONS = [
@@ -118,10 +124,7 @@ function normalizePhrases(raw) {
 }
 
 function triggerKeys(trigger) {
-  return String(trigger || "")
-    .split(/[,，、]/)
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
+  return splitTriggerList(trigger).map((s) => s.toLowerCase());
 }
 
 function validatePersonalize(commands) {
@@ -218,10 +221,20 @@ function splitIds(text) {
 }
 
 function splitKeywords(text) {
-  return String(text || "")
-    .split(/[\n,，、]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return parseWakeKeywordList(text);
+}
+
+// 校验唤醒词配置并生成提示：重复词、过短词、与固定指令触发词冲突
+function checkWakeKeywords(config) {
+  const result = validateWakeKeywords(config.wakeKeywords, {
+    commandTriggers: collectCommandTriggers(config.commands),
+  });
+  const notices = [];
+  if (result.duplicates.length) {
+    notices.push(`已自动去重重复唤醒词：${result.duplicates.join("、")}`);
+  }
+  notices.push(...result.errors, ...result.warnings);
+  return { ...result, notices };
 }
 
 function getDataDir() {
@@ -837,8 +850,10 @@ async function handlePersonalizeSave(input) {
   });
   const error = validatePersonalize(next.commands);
   if (error) return { ok: false, error };
+  const keywordCheck = checkWakeKeywords(next);
+  if (keywordCheck.ok) next.wakeKeywords = keywordCheck.keywords.join(",");
   await saveConfig(next);
-  let warning = "";
+  let warning = keywordCheck.notices.join("；");
   let synced = false;
   if (next.automationId) {
     try {
@@ -846,11 +861,13 @@ async function handlePersonalizeSave(input) {
       synced = true;
       wlog(`已保存个性化设置（固定指令 ${next.commands.length} 条；提示语类别 ${PHRASE_DEFS.length} 个）`);
     } catch (e) {
-      warning = `个性化设置已保存，但同步「QQ 消息」自动化失败：${e.message}`;
-      wlog(warning);
+      const msg = `个性化设置已保存，但同步「QQ 消息」自动化失败：${e.message}`;
+      warning = warning ? `${warning}；${msg}` : msg;
+      wlog(msg);
     }
   } else {
-    warning = "个性化设置已保存，但还没有「QQ 消息」自动化";
+    const msg = "个性化设置已保存，但还没有「QQ 消息」自动化";
+    warning = warning ? `${warning}；${msg}` : msg;
   }
   const refreshed = synced ? await refreshBridgeConfig(next, secrets) : false;
   await monitorOnce();
@@ -876,6 +893,12 @@ async function handleSave(input) {
   if (/\*/.test(next.allowedC2C) || /\*/.test(next.allowedGroups)) {
     return { ok: false, error: "白名单不支持 *，请填写具体的 user_openid / group_openid（被拦截的消息可在日志里看到 chat_key）。" };
   }
+  const keywordCheck = checkWakeKeywords(next);
+  if (!keywordCheck.ok) {
+    return { ok: false, error: keywordCheck.errors.join("；") };
+  }
+  next.wakeKeywords = keywordCheck.keywords.join(",");
+  const keywordWarning = keywordCheck.notices.join("；");
   const appSecretInput = asString(input?.appSecret).trim();
   const webhookUrlInput = asString(input?.webhookUrl).trim();
   const appSecret = appSecretInput || currentSecrets.appSecret;
@@ -889,7 +912,7 @@ async function handleSave(input) {
   const secrets = { appSecret, webhookUrl, replyToken: currentSecrets.replyToken };
   await writeRuntimeFiles(next, secrets);
 
-  let warning = "";
+  let warning = keywordWarning;
   if (next.automationId) {
     try {
       const synced = await syncAutomation(next, { createIfMissing: false });
@@ -899,8 +922,9 @@ async function handleSave(input) {
       }
       wlog("已同步「QQ 消息」自动化（白名单 / 唤醒词 / 回复脚本路径）");
     } catch (e) {
-      warning = `配置已保存，但同步「QQ 消息」自动化失败：${e.message}`;
-      wlog(warning);
+      const msg = `配置已保存，但同步「QQ 消息」自动化失败：${e.message}`;
+      warning = warning ? `${warning}；${msg}` : msg;
+      wlog(msg);
     }
   }
 
@@ -911,8 +935,9 @@ async function handleSave(input) {
       await startBridgeInternal();
       message = "配置已保存，桥接已重启";
     } catch (e) {
-      warning = warning ? `${warning}；桥接启动失败：${e.message}` : `桥接启动失败：${e.message}`;
-      wlog(warning);
+      const msg = `桥接启动失败：${e.message}`;
+      warning = warning ? `${warning}；${msg}` : msg;
+      wlog(msg);
     }
   }
   await monitorOnce();
