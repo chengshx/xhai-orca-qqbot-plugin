@@ -14,6 +14,13 @@ import {
 } from "../assets/matching.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_VERSION = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "orca-plugin.json"), "utf8")).version || "").trim();
+  } catch {
+    return "";
+  }
+})();
 const STORAGE_KEY = "config";
 const AUTOMATION_NAME = "QQ 消息";
 const DEFAULT_CONFIG = {
@@ -765,6 +772,7 @@ async function buildStatusPayload(bundle) {
   const configured = isConfigured(config, secrets);
   return {
     ok: true,
+    pluginVersion: PLUGIN_VERSION,
     config: { ...config },
     secrets: {
       hasAppSecret: Boolean(secrets.appSecret),

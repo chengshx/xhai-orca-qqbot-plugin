@@ -225,6 +225,11 @@ function applyStatus(res, { quiet = false } = {}) {
     return;
   }
   currentStatus = res;
+  const versionNode = $("pluginVersion");
+  if (versionNode && res.pluginVersion) {
+    const v = String(res.pluginVersion).trim().replace(/^v/i, "");
+    if (v) versionNode.textContent = `v${v}`;
+  }
   const st = res.state || {};
   const cfg = res.config || {};
   const sec = res.secrets || {};
