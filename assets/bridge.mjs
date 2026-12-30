@@ -16,11 +16,10 @@ import {
   detectQuoteTarget,
   extractQuotedContent,
   isDuplicateTaskRequest,
-  isLiteralMentionOther,
   isRealGroupWakeReason,
   isStatusQuery,
   matchWakeKeyword,
-  resolveGroupWakeReason,
+  resolveGroupDecision,
   selectRelevantContext,
   taskDedupKey,
 } from "./matching.mjs";
@@ -132,6 +131,7 @@ const SEEN_TTL_MS = 10 * 60 * 1000;
 const SEEN_MAX = 500;
 const GROUP_WINDOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CANCELLED_TTL_MS = 70 * 60 * 1000;
+const DECISION_MAX = 100;
 const state = {
   contexts: {},
   pending: {},
@@ -143,6 +143,7 @@ const state = {
   recentTasks: [],
   blockedChats: {},
   botRefs: {},
+  decisions: [],
 };
 function pruneState(now = Date.now()) {
   for (const [id, p] of Object.entries(state.pending)) {
@@ -203,6 +204,8 @@ function pruneState(now = Date.now()) {
   if (blockedEntries.length > 30) {
     state.blockedChats = Object.fromEntries(blockedEntries.slice(0, 30));
   }
+  if (!Array.isArray(state.decisions)) state.decisions = [];
+  else if (state.decisions.length > DECISION_MAX) state.decisions = state.decisions.slice(0, DECISION_MAX);
 }
 function loadState() {
   try {
@@ -223,6 +226,7 @@ function loadState() {
       if (saved.botRefs && typeof saved.botRefs === "object" && !Array.isArray(saved.botRefs)) {
         state.botRefs = saved.botRefs;
       }
+      if (Array.isArray(saved.decisions)) state.decisions = saved.decisions.slice(0, DECISION_MAX);
     }
   } catch (e) {
     log("warn", `读取 state.json 失败，忽略：${e.message}`);
@@ -327,6 +331,36 @@ function buildBlockedChatsSnapshot() {
     .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
     .slice(0, 30);
   return { generatedAt: now, chats };
+}
+// ---------- 最近消息决策日志 ----------
+function pushDecision(entry) {
+  if (!entry) return;
+  const item = {
+    at: entry.at || Date.now(),
+    msgId: truncate(entry.msgId || "", 80),
+    chatType: entry.chatType === "c2c" ? "c2c" : "group",
+    chatKey: entry.chatKey || "",
+    userName: entry.userName || "",
+    userOpenid: entry.userOpenid || "",
+    content: truncate(entry.content || "", 140),
+    eventType: entry.eventType || "",
+    wakeReason: entry.wakeReason || "",
+    keywordMatched: entry.keywordMatched || "",
+    selfMentioned: Boolean(entry.selfMentioned),
+    mentionedOther: Boolean(entry.mentionedOther),
+    quoted: entry.quoted || "",
+    lane: entry.lane || "",
+    outcome: entry.outcome || "",
+    reason: entry.reason || "",
+  };
+  const list = Array.isArray(state.decisions) ? state.decisions : [];
+  list.unshift(item);
+  state.decisions = list.slice(0, DECISION_MAX);
+  saveState();
+}
+function buildDecisionsSnapshot() {
+  const decisions = Array.isArray(state.decisions) ? state.decisions.slice(0, DECISION_MAX) : [];
+  return { generatedAt: Date.now(), decisions };
 }
 function pruneBlockedAllowedChats(allowedChatKeys) {
   if (!Array.isArray(allowedChatKeys) || !state.blockedChats) return;
@@ -834,12 +868,30 @@ async function handleMessage(chatType, d, opts = {}) {
   }
   if (!content) content = "(空消息)";
 
+  const quoteLog = detectQuoteTarget(d, state.botRefs?.[chatKey] || []);
+  const decisionBase = {
+    msgId,
+    chatType,
+    chatKey,
+    userName,
+    userOpenid,
+    content,
+    eventType,
+    wakeReason,
+    keywordMatched: matchWakeKeyword(analysis.matchText, runtimeCfg.wakeKeywords || []) || "",
+    selfMentioned: analysis.selfMentioned || quoteLog.quotedBot,
+    mentionedOther: analysis.mentionedOther || quoteLog.quotedOther,
+    quoted: quoteLog.quotedBot ? "bot" : quoteLog.quotedOther ? "other" : "",
+  };
+
   if (!isChatAllowed(chatKey)) {
     recordBlockedChat(chatKey, { target, userOpenid, userName, content, eventType, wakeReason });
+    pushDecision({ ...decisionBase, outcome: "ignored", reason: "白名单拦截" });
     log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
     return;
   }
   if (state.seen[msgId]) {
+    pushDecision({ ...decisionBase, outcome: "ignored", reason: "重复事件" });
     log("info", `忽略重复的 QQ ${chatType} 事件：msg_id=${msgId}`);
     return;
   }
@@ -864,6 +916,7 @@ async function handleMessage(chatType, d, opts = {}) {
       }
       pruneState(now);
       saveState();
+      pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
       await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
       return;
     }
@@ -879,6 +932,7 @@ async function handleMessage(chatType, d, opts = {}) {
     if (chatType === "group" && isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
     pruneState(now);
     saveState();
+    pushDecision({ ...decisionBase, lane: "local", outcome: "status_query", reason: "催促/进度查询，直接回复进度" });
     log("info", `收到 QQ ${chatType} 状态查询（唤醒=${wakeReason}），直接回复任务进度：msg_id=${msgId}`);
     await sendCommandReply(chatType, target, msgId, await formatTaskProgress(chatKey), {
       mentionOpenid: userOpenid,
@@ -907,6 +961,13 @@ async function handleMessage(chatType, d, opts = {}) {
     const notes = await buildInboundAttachmentNotes(attachments, { msgId });
     if (notes.length) content = `${content}${content ? "\n" : ""}${notes.join("\n")}`.trim();
   }
+  pushDecision({
+    ...decisionBase,
+    content,
+    lane: classification.lane,
+    outcome: classification.lane === "task" ? (duplicateTask ? "duplicate" : "task") : "chat",
+    reason: duplicateTask ? `重复任务（${classification.reason}）` : classification.reason,
+  });
 
   const norm = {
     msgId,
@@ -2112,8 +2173,8 @@ async function handleGroupFullMessage(d) {
   const chatKey = `group:${groupOpenid}`;
   const userOpenid = String(author.member_openid || "");
   const userName = String(author.member_nickname || author.username || "");
-  const analysis = analyzeMessage(d);
-  const content = analysis.displayContent;
+  const preAnalysis = analyzeMessage(d);
+  const content = preAnalysis.displayContent;
   if (!isChatAllowed(chatKey)) {
     recordBlockedChat(chatKey, {
       target: groupOpenid,
@@ -2123,19 +2184,63 @@ async function handleGroupFullMessage(d) {
       eventType: "GROUP_MESSAGE_CREATE",
       wakeReason: "",
     });
+    pushDecision({
+      msgId,
+      chatType: "group",
+      chatKey,
+      userName,
+      userOpenid,
+      content: content || "(空消息)",
+      eventType: "GROUP_MESSAGE_CREATE",
+      outcome: "ignored",
+      reason: "白名单拦截",
+    });
     log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
     return;
   }
   if (state.seen[msgId]) {
+    pushDecision({
+      msgId,
+      chatType: "group",
+      chatKey,
+      userName,
+      userOpenid,
+      content: content || "(空消息)",
+      eventType: "GROUP_MESSAGE_CREATE",
+      outcome: "ignored",
+      reason: "重复事件",
+    });
     log("debug", `忽略重复的群消息：msg_id=${msgId}`);
     return;
   }
 
   const now = Date.now();
-  const quote = detectQuoteTarget(d, state.botRefs?.[chatKey] || []);
-  const selfMentioned = analysis.selfMentioned || quote.quotedBot;
-  const matchedKeyword = findWakeKeyword(analysis.matchText);
-  const keyword = Boolean(matchedKeyword);
+  const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
+  const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
+  const decision = resolveGroupDecision(d, {
+    wakeKeywords: runtimeCfg.wakeKeywords || [],
+    selfNames: botUsername ? [botUsername] : [],
+    botRefs: state.botRefs?.[chatKey] || [],
+    lastWakeAt: lastActive,
+    now,
+    windowMs,
+  });
+  const { analysis, quote, matchedKeyword, keyword, selfMentioned, mentionedOther, wakeReason } = decision;
+  const quoteLabel = quote.quotedBot ? "bot" : quote.quotedOther ? "other" : "";
+  const decisionBase = {
+    msgId,
+    chatType: "group",
+    chatKey,
+    userName,
+    userOpenid,
+    content: content || "(空消息)",
+    eventType: "GROUP_MESSAGE_CREATE",
+    wakeReason,
+    keywordMatched: matchedKeyword || "",
+    selfMentioned,
+    mentionedOther,
+    quoted: quoteLabel,
+  };
   if (quote.quotedBot) {
     log("info", `群消息引用了机器人消息：msg_id=${msgId} group_openid=${groupOpenid}${matchedKeyword ? `（同时命中唤醒词「${matchedKeyword}」）` : ""}`);
   } else if (quote.quotedOther) {
@@ -2147,23 +2252,6 @@ async function handleGroupFullMessage(d) {
       `群消息命中唤醒词「${matchedKeyword}」：msg_id=${msgId} group_openid=${groupOpenid}${selfMentioned ? "（同时 @ 机器人/引用机器人）" : ""}`,
     );
   }
-  const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
-  const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
-  const mentionedOther =
-    analysis.mentionedOther ||
-    quote.quotedOther ||
-    isLiteralMentionOther(analysis.matchText, {
-      selfNames: botUsername ? [botUsername] : [],
-      wakeKeywords: runtimeCfg.wakeKeywords || [],
-    });
-  const wakeReason = resolveGroupWakeReason({
-    selfMentioned,
-    keywordMatched: keyword,
-    mentionedOther,
-    lastWakeAt: lastActive,
-    now,
-    windowMs,
-  });
   const hasAttachments = Array.isArray(d?.attachments) && d.attachments.length > 0;
 
   // 群全量消息中的本地固定指令：仅 @机器人/引用机器人 或命中唤醒词时触发，
@@ -2182,6 +2270,7 @@ async function handleGroupFullMessage(d) {
       if (isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
       pruneState(now);
       saveState();
+      pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
       await handleLocalCommand(localCmd, {
         chatType: "group",
         target: groupOpenid,
@@ -2195,6 +2284,11 @@ async function handleGroupFullMessage(d) {
   }
 
   if (!wakeReason || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(analysis.matchText))) {
+    let ignoreReason = "未命中唤醒条件";
+    if (quote.quotedOther) ignoreReason = "引用他人消息，不续聊";
+    else if (mentionedOther) ignoreReason = analysis.mentionAll ? "@全体成员，不续聊" : "@其他群友/机器人，不续聊";
+    else if (wakeReason === "followup") ignoreReason = "续聊附和/空消息已跳过";
+    else if (windowMs <= 0) ignoreReason = "未命中唤醒词（续聊已关闭）";
     appendContext(chatKey, {
       role: "user",
       text: truncate(content || "(空消息)", 1000),
@@ -2205,7 +2299,8 @@ async function handleGroupFullMessage(d) {
     state.seen[msgId] = now;
     pruneState(now);
     saveState();
-    log("debug", `未唤醒群消息已存入上下文：msg_id=${msgId} group_openid=${groupOpenid}`);
+    pushDecision({ ...decisionBase, outcome: "ignored", reason: ignoreReason });
+    log("debug", `未唤醒群消息已存入上下文：msg_id=${msgId} group_openid=${groupOpenid}（${ignoreReason}）`);
     return;
   }
 
@@ -2536,6 +2631,11 @@ const server = http.createServer(async (req, res) => {
       const auth = req.headers["authorization"] || "";
       if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
       return send(200, { ok: true, ...buildBlockedChatsSnapshot() });
+    }
+    if (req.method === "GET" && urlPath === "/decisions") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      return send(200, { ok: true, ...buildDecisionsSnapshot() });
     }
     if (req.method === "POST" && urlPath === "/refresh-config") {
       const auth = req.headers["authorization"] || "";

@@ -1,0 +1,271 @@
+[
+  {
+    "name": "15:31 @机器人 请求测试环境 openid",
+    "source": "2026-12-29 15:31 群聊（bridge.log 07:31:46Z）",
+    "inWindow": false,
+    "botRefs": [],
+    "event": {
+      "id": "replay-15-31-mention",
+      "message_type": 0,
+      "content": "<@!BOT-SELF> 给我一个测试环境没有 名下没有 投票的openid",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [
+        {
+          "member_openid": "BOT-SELF",
+          "member_nickname": "程小嘻（鹏业）",
+          "is_you": true,
+          "bot": true,
+          "scope": "single"
+        }
+      ],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_1=="] }
+    },
+    "expect": {
+      "wakeReason": "mention",
+      "selfMentioned": true,
+      "keyword": false,
+      "mentionedOther": false,
+      "quoted": "",
+      "lane": "chat"
+    }
+  },
+  {
+    "name": "15:34 引用机器人消息催促，不再进入任务队列",
+    "source": "2026-12-29 15:34 群聊（引用机器人回执「能不能快一点。」）",
+    "inWindow": true,
+    "botRefs": ["REFIDX_BOT_SELF=="],
+    "event": {
+      "id": "replay-15-34-quote-bot",
+      "message_type": 103,
+      "content": "能不能快一点。",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [],
+      "msg_elements": [
+        {
+          "msg_idx": "REFIDX_BOT_SELF==",
+          "message_type": 103,
+          "content": "@Q °。 收到，我这就去处理，弄好了回复你～"
+        }
+      ],
+      "message_scene": {
+        "ext": ["msg_idx=REFIDX_SELF_2==", "ref_msg_idx=REFIDX_BOT_SELF=="]
+      }
+    },
+    "expect": {
+      "wakeReason": "mention",
+      "selfMentioned": true,
+      "keyword": false,
+      "mentionedOther": false,
+      "quoted": "bot",
+      "statusQuery": true,
+      "lane": "chat"
+    }
+  },
+  {
+    "name": "15:35 @其他机器人不唤醒，即使 @ 对象 bot=true",
+    "source": "2026-12-29 15:35 群聊（@程少的私人助理）",
+    "inWindow": true,
+    "botRefs": [],
+    "event": {
+      "id": "replay-15-35-other-bot",
+      "message_type": 0,
+      "content": "<@!BOT-OTHER> 给我一个测试环境没有 名下没有 投票的openid",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [
+        {
+          "member_openid": "BOT-OTHER",
+          "member_nickname": "程少的私人助理",
+          "is_you": false,
+          "bot": true,
+          "scope": "single"
+        }
+      ],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_3=="] }
+    },
+    "expect": {
+      "wakeReason": "",
+      "selfMentioned": false,
+      "keyword": false,
+      "mentionedOther": true,
+      "quoted": ""
+    }
+  },
+  {
+    "name": "12-28 纯文本 @群友，续聊窗口内也不转发",
+    "source": "2026-12-28 15:34 群聊（@倾心丶 什么情况下 配了权限 不给菜单啊）",
+    "inWindow": true,
+    "botRefs": [],
+    "event": {
+      "id": "replay-12-28-literal-at",
+      "message_type": 0,
+      "content": "@倾心丶 什么情况下  配了权限  不给菜单啊",
+      "author": { "member_openid": "U-OTHER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_4=="] }
+    },
+    "expect": {
+      "wakeReason": "",
+      "selfMentioned": false,
+      "keyword": false,
+      "mentionedOther": true,
+      "quoted": ""
+    }
+  },
+  {
+    "name": "唤醒词无空格：小嘻何翠兰... 直接命中关键词",
+    "source": "2026-12-28 16:02 群聊（小嘻何翠兰账号的密码我不知道，能帮我改成跟管理员一致么）",
+    "inWindow": false,
+    "botRefs": [],
+    "event": {
+      "id": "replay-no-space-keyword",
+      "message_type": 0,
+      "content": "小嘻何翠兰账号的密码我不知道，能帮我改成跟管理员一致么",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "倾心丶", "bot": false },
+      "mentions": [],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_5=="] }
+    },
+    "expect": {
+      "wakeReason": "keyword",
+      "selfMentioned": false,
+      "keyword": true,
+      "mentionedOther": false,
+      "quoted": "",
+      "lane": "task"
+    }
+  },
+  {
+    "name": "续聊窗口内群友闲聊只走即时通道，不进入任务队列",
+    "source": "2026-12-29 15:35 群聊（你这个都没有对应的sql你指望它快？）",
+    "inWindow": true,
+    "botRefs": [],
+    "event": {
+      "id": "replay-followup-chatter",
+      "message_type": 0,
+      "content": "你这个都没有对应的sql你指望它快？",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "倾心丶", "bot": false },
+      "mentions": [],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_6=="] }
+    },
+    "expect": {
+      "wakeReason": "followup",
+      "selfMentioned": false,
+      "keyword": false,
+      "mentionedOther": false,
+      "quoted": "",
+      "lane": "chat"
+    }
+  },
+  {
+    "name": "关键词唤醒的业务单查询任务",
+    "source": "2026-12-29 18:04 群聊（小嘻 帮我查一下这个业务单的经办人012612290000250）",
+    "inWindow": false,
+    "botRefs": [],
+    "event": {
+      "id": "replay-keyword-task",
+      "message_type": 0,
+      "content": "小嘻 帮我查一下这个业务单的经办人012612290000250",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "倾心丶", "bot": false },
+      "mentions": [],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_7=="] }
+    },
+    "expect": {
+      "wakeReason": "keyword",
+      "selfMentioned": false,
+      "keyword": true,
+      "mentionedOther": false,
+      "quoted": "",
+      "lane": "task"
+    }
+  },
+  {
+    "name": "@机器人 总结查询结果，进入任务队列",
+    "source": "2026-12-29 18:05 群聊（@程小嘻（鹏业） 把这个查询总结一下下次直接用...）",
+    "inWindow": false,
+    "botRefs": [],
+    "event": {
+      "id": "replay-mention-summary-task",
+      "message_type": 0,
+      "content": "<@!BOT-SELF> 把这个查询总结一下下次直接用，这个会经常用到，根据业务单号查，根据业务单类型查，根据物业区域名称查等等~",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "倾心丶", "bot": false },
+      "mentions": [
+        {
+          "member_openid": "BOT-SELF",
+          "member_nickname": "程小嘻（鹏业）",
+          "is_you": true,
+          "bot": true,
+          "scope": "single"
+        }
+      ],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_8=="] }
+    },
+    "expect": {
+      "wakeReason": "mention",
+      "selfMentioned": true,
+      "keyword": false,
+      "mentionedOther": false,
+      "quoted": "",
+      "lane": "task"
+    }
+  },
+  {
+    "name": "引用他人消息且未 @机器人：续聊窗口内也不转发",
+    "source": "引用他人消息场景回放",
+    "inWindow": true,
+    "botRefs": ["REFIDX_BOT_SELF=="],
+    "event": {
+      "id": "replay-quote-other",
+      "message_type": 103,
+      "content": "这个怎么处理？",
+      "author": { "member_openid": "U-OTHER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [],
+      "msg_elements": [
+        {
+          "msg_idx": "REFIDX_USER_1==",
+          "message_type": 103,
+          "content": "别人的需求说明"
+        }
+      ],
+      "message_scene": {
+        "ext": ["msg_idx=REFIDX_SELF_9==", "ref_msg_idx=REFIDX_USER_1=="]
+      }
+    },
+    "expect": {
+      "wakeReason": "",
+      "selfMentioned": false,
+      "keyword": false,
+      "mentionedOther": true,
+      "quoted": "other"
+    }
+  },
+  {
+    "name": "@机器人 催促进度：走本地进度查询，不进入任务队列",
+    "source": "2026-12-29 15:31 群聊（@程小嘻 能不能快一点）",
+    "inWindow": false,
+    "botRefs": [],
+    "event": {
+      "id": "replay-mention-status",
+      "message_type": 0,
+      "content": "<@!BOT-SELF> 能不能快一点。",
+      "author": { "member_openid": "U-OWNER", "member_nickname": "Q °。", "bot": false },
+      "mentions": [
+        {
+          "member_openid": "BOT-SELF",
+          "member_nickname": "程小嘻（鹏业）",
+          "is_you": true,
+          "bot": true,
+          "scope": "single"
+        }
+      ],
+      "message_scene": { "ext": ["msg_idx=REFIDX_SELF_10=="] }
+    },
+    "expect": {
+      "wakeReason": "mention",
+      "selfMentioned": true,
+      "keyword": false,
+      "mentionedOther": false,
+      "quoted": "",
+      "statusQuery": true,
+      "lane": "chat"
+    }
+  }
+]

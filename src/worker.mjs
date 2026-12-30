@@ -927,6 +927,38 @@ async function handleBlockedList() {
   }
 }
 
+function emptyDecisionsPayload(reason) {
+  return {
+    ok: true,
+    available: false,
+    reason: reason || "",
+    generatedAt: Date.now(),
+    decisions: [],
+  };
+}
+
+async function handleDecisionsList() {
+  const { config, secrets } = await readBundle();
+  if (!isConfigured(config, secrets)) {
+    return emptyDecisionsPayload("请先在「配置」页完成机器人信息设置");
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.replyPort}/decisions`, {
+      headers: { Authorization: `Bearer ${secrets.replyToken}` },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (res.status === 401) return emptyDecisionsPayload("连接器令牌不一致，请在「概览」页点击重启连接器");
+    if (!res.ok) return emptyDecisionsPayload(`读取决策记录失败（HTTP ${res.status}）`);
+    const data = await res.json();
+    if (!data || !data.ok) return emptyDecisionsPayload(data?.error || "读取决策记录失败");
+    return { ok: true, available: true, reason: "", ...data };
+  } catch {
+    return emptyDecisionsPayload(
+      bridgeChild ? "连接器正在启动或暂时无法连接，请稍后重试" : "连接器未运行，启动后可查看最近决策",
+    );
+  }
+}
+
 async function refreshBridgeConfig(config, secrets) {
   try {
     const res = await fetch(`http://127.0.0.1:${config.replyPort}/refresh-config`, {
@@ -1227,6 +1259,7 @@ export default async function activate(orca) {
   orca.panels.handle("xhai.logs.get", wrap(async () => logsPayload()));
   orca.panels.handle("xhai.tasks.list", wrap(handleTasksList));
   orca.panels.handle("xhai.blocked.list", wrap(handleBlockedList));
+  orca.panels.handle("xhai.decisions.list", wrap(handleDecisionsList));
   orca.panels.handle("xhai.whitelist.add", wrap(handleWhitelistAdd));
   orca.panels.handle("xhai.personalize.save", wrap(handlePersonalizeSave));
 

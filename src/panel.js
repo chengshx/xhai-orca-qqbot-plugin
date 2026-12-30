@@ -62,6 +62,7 @@ let currentLogsText = "";
 let activeTab = "overview";
 let tasksBusy = false;
 let blockedBusy = false;
+let decisionsBusy = false;
 let personalizeReady = false;
 const personalizeMeta = {
   actions: [],
@@ -668,6 +669,77 @@ async function refreshBlocked({ quiet = false } = {}) {
   }
 }
 
+async function refreshDecisions({ quiet = false } = {}) {
+  if (decisionsBusy) return null;
+  decisionsBusy = true;
+  try {
+    const res = await req("xhai.decisions.list", {});
+    if (!res || res.ok === false) {
+      if (!quiet) showToast(res?.error || "读取决策记录失败", "error");
+      return res;
+    }
+    renderDecisions(res);
+    return res;
+  } finally {
+    decisionsBusy = false;
+  }
+}
+
+const DECISION_OUTCOME_META = {
+  task: { label: "进入任务队列", badge: "success" },
+  chat: { label: "即时通道", badge: "primary" },
+  duplicate: { label: "重复任务", badge: "warning" },
+  local_command: { label: "本地指令", badge: "primary" },
+  status_query: { label: "进度查询", badge: "primary" },
+  ignored: { label: "未处理", badge: "neutral" },
+};
+
+function renderDecisionRow(d) {
+  const chatType = d.chatType === "c2c" ? "c2c" : "group";
+  const row = el("div", "blocked-row");
+  const head = el("div", "blocked-head");
+  head.append(el("span", `chat-tag ${chatType}`, chatType === "c2c" ? "私聊" : "群聊"));
+  head.append(el("span", "blocked-name", d.userName || (chatType === "c2c" ? "私聊用户" : "群成员")));
+  const meta = DECISION_OUTCOME_META[d.outcome] || { label: d.outcome || "未知", badge: "neutral" };
+  head.append(el("span", `badge ${meta.badge}`, meta.label));
+  head.append(el("span", "blocked-time", fmtClock(d.at)));
+  row.append(head);
+
+  const content = el("div", "blocked-content", d.content || "（无文本内容）");
+  content.title = d.content || "";
+  row.append(content);
+
+  const parts = [];
+  if (d.wakeReason) parts.push(`唤醒=${d.wakeReason}`);
+  if (d.keywordMatched) parts.push(`命中词=${d.keywordMatched}`);
+  if (d.quoted) parts.push(d.quoted === "bot" ? "引用机器人" : "引用他人");
+  if (d.mentionedOther) parts.push("@他人");
+  if (d.selfMentioned) parts.push("@机器人");
+  if (d.reason) parts.push(d.reason);
+  const foot = el("div", "blocked-foot");
+  const metaEl = el("span", "blocked-id", parts.join(" · ") || "—");
+  metaEl.title = parts.join(" · ");
+  foot.append(metaEl);
+  row.append(foot);
+  return row;
+}
+
+function renderDecisions(res) {
+  const list = $("decisionList");
+  if (!list) return;
+  list.replaceChildren();
+  if (!res || res.available === false) {
+    list.append(el("div", "blocked-empty", res?.reason || "暂时无法读取最近决策"));
+    return;
+  }
+  const items = Array.isArray(res.decisions) ? res.decisions : [];
+  if (!items.length) {
+    list.append(el("div", "blocked-empty", "暂无消息决策记录"));
+    return;
+  }
+  for (const item of items) list.append(renderDecisionRow(item));
+}
+
 async function addToWhitelist(chatKey) {
   const res = await req("xhai.whitelist.add", { chatKey });
   if (!res.ok) {
@@ -967,6 +1039,7 @@ function setActiveTab(tab, { persist = true } = {}) {
   if (tab === "logs") {
     void refreshLogs();
     void refreshBlocked({ quiet: true });
+    void refreshDecisions({ quiet: true });
   }
 }
 
@@ -1056,6 +1129,10 @@ async function init() {
   wire("refreshBlockedBtn", async () => {
     const res = await refreshBlocked();
     if (res && res.ok !== false) showToast("拦截列表已刷新", "info");
+  });
+  wire("refreshDecisionsBtn", async () => {
+    const res = await refreshDecisions();
+    if (res && res.ok !== false) showToast("决策记录已刷新", "info");
   });
   wire("goConfigWhitelistBtn", async () => {
     setActiveTab("config");
@@ -1180,7 +1257,8 @@ async function init() {
   wire("refreshLogsBtn", async () => {
     await refreshLogs();
     await refreshBlocked({ quiet: true });
-    showToast("日志与拦截列表已刷新", "info");
+    await refreshDecisions({ quiet: true });
+    showToast("日志与列表已刷新", "info");
   });
   wire("copyLogsBtn", async () => {
     const text = currentLogsText || ($("logBox")?.textContent || "");
@@ -1244,6 +1322,11 @@ async function init() {
   setInterval(() => {
     if (document.hidden || activeTab !== "logs" || busy || blockedBusy) return;
     void refreshBlocked({ quiet: true });
+  }, 4000);
+
+  setInterval(() => {
+    if (document.hidden || activeTab !== "logs" || busy || decisionsBusy) return;
+    void refreshDecisions({ quiet: true });
   }, 4000);
 }
 

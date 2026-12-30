@@ -591,3 +591,45 @@ export function resolveGroupWakeReason(options = {}) {
   if (isWithinWakeWindow(lastWakeAt, now, windowMs)) return "followup";
   return "";
 }
+
+// 群全量消息的统一决策入口：桥接与离线回放测试共用同一套判断逻辑
+export function resolveGroupDecision(d, options = {}) {
+  const {
+    wakeKeywords = [],
+    selfNames = [],
+    botRefs = [],
+    lastWakeAt = 0,
+    now = Date.now(),
+    windowMs = 0,
+  } = options;
+  const analysis = analyzeMessage(d);
+  const quote = detectQuoteTarget(d, botRefs);
+  const matchedKeyword = matchWakeKeyword(analysis.matchText, wakeKeywords);
+  const keyword = Boolean(matchedKeyword);
+  const selfMentioned = analysis.selfMentioned || quote.quotedBot;
+  const mentionedOther =
+    analysis.mentionedOther ||
+    quote.quotedOther ||
+    isLiteralMentionOther(analysis.matchText, { selfNames, wakeKeywords });
+  const wakeReason = resolveGroupWakeReason({
+    selfMentioned,
+    keywordMatched: keyword,
+    mentionedOther,
+    lastWakeAt,
+    now,
+    windowMs,
+  });
+  const classification = classifyMessage(analysis.matchText, { wakeKeywords, wakeReason });
+  const statusQuery = isStatusQuery(analysis.matchText, wakeKeywords);
+  return {
+    analysis,
+    quote,
+    matchedKeyword,
+    keyword,
+    selfMentioned,
+    mentionedOther,
+    wakeReason,
+    classification,
+    statusQuery,
+  };
+}
