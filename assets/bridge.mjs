@@ -86,6 +86,7 @@ const cfg = {
   attachmentRetentionDays: 7,
   taskProgressNotifyMinutes: 2,
   adminOpenids: "",
+  ownerTitle: "主人",
   groupOverrides: "",
   groupMemoryPolicy: "admin",
   groupRateLimitPerMinute: 10,
@@ -570,7 +571,7 @@ const PHRASE_DEFAULTS = {
   cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消哦～"],
   cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
   retry_none: ["没有找到你可重试的失败任务哦～"],
-  memory_denied: ["抱歉，群聊里不能修改我的记忆、规则或人设，这类设置需要主人私聊或群主/管理员确认哦～"],
+  memory_denied: ["抱歉，群聊里不能修改我的记忆、规则或人设，这类设置需要{owner}私聊或群主/管理员确认哦～"],
   task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
   task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
   task_progress_notice: ["这条任务还在处理中，已经等待约 {minutes} 分钟，请再稍等一下～"],
@@ -1065,7 +1066,7 @@ async function handleMessage(chatType, d, opts = {}) {
     });
     log("info", `拦截群成员修改记忆/规则请求：msg_id=${msgId} role=${userRole} policy=${cfg.groupMemoryPolicy}`);
     if (wakeReason === "mention" || wakeReason === "keyword" || wakeReason === "retry") {
-      await sendCommandReply(chatType, target, msgId, pickPhrase("memory_denied"), {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("memory_denied", { owner: cfg.ownerTitle || "主人", user: userName || "朋友" }), {
         mentionOpenid: userOpenid,
         userName: userName || "",
       });
