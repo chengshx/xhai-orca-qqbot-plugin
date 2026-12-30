@@ -4,6 +4,7 @@ import {
   analyzeMessage,
   classifyMessage,
   detectLocalCommand,
+  detectQuoteTarget,
   isDuplicateTaskRequest,
   isLiteralMentionOther,
   isRealGroupWakeReason,
@@ -12,6 +13,7 @@ import {
   matchWakeKeyword,
   normalizeCommandText,
   normalizeText,
+  parseMessageScene,
   parseWakeKeywordList,
   resolveGroupWakeReason,
   selectRelevantContext,
@@ -428,6 +430,41 @@ test("「@机器人 帮助」触发本地指令，「@张三 帮助」不触发"
     })?.action,
     "queue",
   );
+});
+
+test("引用消息识别：ref_msg_idx 命中机器人消息才算引用机器人", () => {
+  const quoted = {
+    content: "这个怎么处理？",
+    message_type: 103,
+    message_scene: {
+      source: "default",
+      ext: ["msg_idx=REFIDX_self==", "ref_msg_idx=REFIDX_bot==", "auth_token=abc"],
+    },
+  };
+  assert.deepEqual(parseMessageScene(quoted), {
+    msgIdx: "REFIDX_self==",
+    refMsgIdx: "REFIDX_bot==",
+    authToken: "abc",
+  });
+  const botQuote = detectQuoteTarget(quoted, ["REFIDX_bot=="]);
+  assert.equal(botQuote.quoted, true);
+  assert.equal(botQuote.quotedBot, true);
+  assert.equal(botQuote.quotedOther, false);
+  const otherQuote = detectQuoteTarget(quoted, ["REFIDX_someone=="]);
+  assert.equal(otherQuote.quotedBot, false);
+  assert.equal(otherQuote.quotedOther, true);
+  const noQuote = detectQuoteTarget({ content: "你好", message_scene: { ext: ["msg_idx=REFIDX_a=="] } }, ["REFIDX_bot=="]);
+  assert.equal(noQuote.quoted, false);
+  assert.equal(noQuote.quotedBot, false);
+  assert.equal(noQuote.quotedOther, false);
+  // message_type=103 但没有 ref_msg_idx 时，回退用 msg_elements[].msg_idx
+  const fallback = {
+    message_type: 103,
+    msg_elements: [{ msg_idx: "REFIDX_ref==", content: "被引用内容" }],
+    message_scene: { ext: ["msg_idx=REFIDX_self=="] },
+  };
+  assert.equal(parseMessageScene(fallback).refMsgIdx, "REFIDX_ref==");
+  assert.equal(detectQuoteTarget(fallback, ["REFIDX_ref=="]).quotedBot, true);
 });
 
 test("纯文本 @群友 不触发续聊；@机器人/@唤醒词 不误判", () => {

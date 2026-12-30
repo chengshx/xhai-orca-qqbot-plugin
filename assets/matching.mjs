@@ -213,6 +213,48 @@ export function isLiteralMentionOther(text, { selfNames = [], wakeKeywords = [] 
   return true;
 }
 
+// 解析 QQ 事件里的引用消息信息：
+// message_scene.ext 形如 ["msg_idx=REFIDX_...", "ref_msg_idx=REFIDX_...", "auth_token=..."]
+export function parseMessageScene(d) {
+  const ext = Array.isArray(d?.message_scene?.ext) ? d.message_scene.ext : [];
+  const map = new Map();
+  for (const item of ext) {
+    const s = String(item ?? "");
+    const i = s.indexOf("=");
+    if (i <= 0) continue;
+    const key = s.slice(0, i).trim();
+    const value = s.slice(i + 1).trim();
+    if (key && !map.has(key)) map.set(key, value);
+  }
+  let refMsgIdx = map.get("ref_msg_idx") || "";
+  if (!refMsgIdx && Number(d?.message_type) === 103) {
+    const elements = Array.isArray(d?.msg_elements) ? d.msg_elements : [];
+    for (const el of elements) {
+      const idx = String(el?.msg_idx || "").trim();
+      if (idx) {
+        refMsgIdx = idx;
+        break;
+      }
+    }
+  }
+  return {
+    msgIdx: map.get("msg_idx") || "",
+    refMsgIdx,
+    authToken: map.get("auth_token") || "",
+  };
+}
+
+// 判断引用目标：ref_msg_idx 命中机器人发过的消息索引 → 引用机器人；否则视为引用他人
+export function detectQuoteTarget(d, botRefs = []) {
+  const scene = parseMessageScene(d);
+  if (!scene.refMsgIdx) {
+    return { quoted: false, quotedBot: false, quotedOther: false, refMsgIdx: "" };
+  }
+  const refs = new Set((Array.isArray(botRefs) ? botRefs : []).map((x) => String(x || "").trim()).filter(Boolean));
+  const quotedBot = refs.has(scene.refMsgIdx);
+  return { quoted: true, quotedBot, quotedOther: !quotedBot, refMsgIdx: scene.refMsgIdx };
+}
+
 function mentionNickname(mention) {
   return String(mention?.member_nickname || mention?.username || "").trim();
 }

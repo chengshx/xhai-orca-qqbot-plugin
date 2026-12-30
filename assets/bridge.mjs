@@ -13,6 +13,7 @@ import {
   analyzeMessage,
   classifyMessage,
   detectLocalCommand,
+  detectQuoteTarget,
   isDuplicateTaskRequest,
   isLiteralMentionOther,
   isRealGroupWakeReason,
@@ -127,7 +128,18 @@ const SEEN_TTL_MS = 10 * 60 * 1000;
 const SEEN_MAX = 500;
 const GROUP_WINDOW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CANCELLED_TTL_MS = 70 * 60 * 1000;
-const state = { contexts: {}, pending: {}, seen: {}, groupWindows: {}, queues: {}, activeTasks: {}, cancelled: {}, recentTasks: [], blockedChats: {} };
+const state = {
+  contexts: {},
+  pending: {},
+  seen: {},
+  groupWindows: {},
+  queues: {},
+  activeTasks: {},
+  cancelled: {},
+  recentTasks: [],
+  blockedChats: {},
+  botRefs: {},
+};
 function pruneState(now = Date.now()) {
   for (const [id, p] of Object.entries(state.pending)) {
     if (!p || now > (p.expires_at || 0)) delete state.pending[id];
@@ -163,6 +175,20 @@ function pruneState(now = Date.now()) {
   if (!state.blockedChats || typeof state.blockedChats !== "object" || Array.isArray(state.blockedChats)) {
     state.blockedChats = {};
   }
+  if (!state.botRefs || typeof state.botRefs !== "object" || Array.isArray(state.botRefs)) {
+    state.botRefs = {};
+  }
+  for (const [key, list] of Object.entries(state.botRefs)) {
+    if (!Array.isArray(list)) {
+      delete state.botRefs[key];
+      continue;
+    }
+    if (list.length > 200) state.botRefs[key] = list.slice(-200);
+  }
+  const botRefEntries = Object.entries(state.botRefs);
+  if (botRefEntries.length > 100) {
+    state.botRefs = Object.fromEntries(botRefEntries.slice(-100));
+  }
   const BLOCKED_CHAT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
   for (const [key, entry] of Object.entries(state.blockedChats)) {
     if (!entry || !entry.lastSeenAt || now - entry.lastSeenAt > BLOCKED_CHAT_TTL_MS) delete state.blockedChats[key];
@@ -189,6 +215,9 @@ function loadState() {
       if (Array.isArray(saved.recentTasks)) state.recentTasks = saved.recentTasks.slice(0, 20);
       if (saved.blockedChats && typeof saved.blockedChats === "object" && !Array.isArray(saved.blockedChats)) {
         state.blockedChats = saved.blockedChats;
+      }
+      if (saved.botRefs && typeof saved.botRefs === "object" && !Array.isArray(saved.botRefs)) {
+        state.botRefs = saved.botRefs;
       }
     }
   } catch (e) {
@@ -527,6 +556,95 @@ function refreshRuntimeConfig() {
   });
 }
 
+// ---------- 入站附件下载 ----------
+const INBOUND_ATTACHMENTS_DIR = path.join(configDir, "attachments");
+const INBOUND_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+const INBOUND_ATTACHMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+function safeAttachmentName(name, fallback) {
+  const cleaned = String(name || "")
+    .replace(/[\\/:*?"<>|\r\n\t]/g, "_")
+    .replace(/^\.+/, "")
+    .trim()
+    .slice(0, 120);
+  return cleaned || fallback;
+}
+function cleanupOldAttachments() {
+  try {
+    if (!fs.existsSync(INBOUND_ATTACHMENTS_DIR)) return;
+    const now = Date.now();
+    for (const name of fs.readdirSync(INBOUND_ATTACHMENTS_DIR)) {
+      const filePath = path.join(INBOUND_ATTACHMENTS_DIR, name);
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.isFile() && now - stat.mtimeMs > INBOUND_ATTACHMENT_TTL_MS) {
+          fs.rmSync(filePath, { force: true });
+        }
+      } catch {
+        /* ignore single file */
+      }
+    }
+  } catch {
+    /* ignore dir errors */
+  }
+}
+async function downloadInboundAttachment(att, { msgId, index }) {
+  const contentType = String(att?.content_type || "").trim();
+  const isVoice = contentType.toLowerCase() === "voice";
+  const asr = String(att?.asr_refer_text || "").trim();
+  const defaultName = isVoice ? `voice-${index + 1}.wav` : `attachment-${index + 1}`;
+  const displayName = String(att?.filename || defaultName).trim() || defaultName;
+  if (isVoice && asr) {
+    return { kind: "voice-asr", name: displayName, asr };
+  }
+  const url = String((isVoice ? att?.voice_wav_url || att?.url : att?.url) || "").trim();
+  if (!url) return { kind: "failed", name: displayName, error: "缺少下载链接" };
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const declared = Number(res.headers.get("content-length") || 0);
+    if (declared > INBOUND_ATTACHMENT_MAX_BYTES) {
+      throw new Error(`文件过大（${Math.round(declared / 1024 / 1024)}MB，上限 50MB）`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length) throw new Error("下载内容为空");
+    if (buf.length > INBOUND_ATTACHMENT_MAX_BYTES) throw new Error("文件过大（超过 50MB 上限）");
+    await fs.promises.mkdir(INBOUND_ATTACHMENTS_DIR, { recursive: true });
+    const hash = crypto.createHash("sha1").update(`${msgId}:${index}:${url}`).digest("hex").slice(0, 10);
+    const safeName = safeAttachmentName(displayName, defaultName);
+    const outPath = path.join(INBOUND_ATTACHMENTS_DIR, `${hash}-${safeName}`);
+    await fs.promises.writeFile(outPath, buf);
+    return {
+      kind: isVoice ? "voice-file" : "file",
+      name: displayName,
+      path: outPath,
+      size: buf.length,
+      contentType,
+    };
+  } catch (e) {
+    return { kind: "failed", name: displayName, error: e.message };
+  }
+}
+async function buildInboundAttachmentNotes(attachments, { msgId }) {
+  if (!Array.isArray(attachments) || !attachments.length) return [];
+  const limited = attachments.slice(0, 10);
+  const results = await Promise.all(
+    limited.map((att, index) => downloadInboundAttachment(att || {}, { msgId, index })),
+  );
+  const notes = [];
+  for (const item of results) {
+    if (!item) continue;
+    if (item.kind === "voice-asr") {
+      notes.push(`[语音转写: ${truncate(item.asr, 1000)}]`);
+    } else if (item.kind === "file" || item.kind === "voice-file") {
+      const typePart = item.contentType ? `，类型 ${item.contentType}` : "";
+      notes.push(`[附件内容: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`);
+    } else if (item.kind === "failed") {
+      notes.push(`[附件: ${item.name} 下载失败：${item.error}]`);
+    }
+  }
+  return notes;
+}
+
 // ---------- 入站：QQ 事件 -> Orca webhook ----------
 function buildContextText(chatKey, opts = {}) {
   const { maxUserTs = Infinity, excludeMsgId = "", speaker = "" } = opts;
@@ -709,6 +827,11 @@ async function handleMessage(chatType, d, opts = {}) {
       userName: userName || "",
     });
     return;
+  }
+
+  if (attachments.length) {
+    const notes = await buildInboundAttachmentNotes(attachments, { msgId });
+    if (notes.length) content = `${content}${content ? "\n" : ""}${notes.join("\n")}`.trim();
   }
 
   const norm = {
@@ -996,8 +1119,24 @@ async function uploadQQMediaFile(chatType, target, file) {
   return { fileInfo, fileName, size: stat.size };
 }
 
+// 记录机器人发出消息的 ref_idx / id，用于识别用户「引用机器人消息」
+function recordBotRef(chatType, target, data) {
+  const ref = String(data?.ext_info?.ref_idx || data?.ref_idx || "").trim();
+  const id = String(data?.id || "").trim();
+  if (!ref && !id) return;
+  const chatKey = chatType === "c2c" ? `c2c:${target}` : `group:${target}`;
+  if (!state.botRefs || typeof state.botRefs !== "object" || Array.isArray(state.botRefs)) {
+    state.botRefs = {};
+  }
+  const list = Array.isArray(state.botRefs[chatKey]) ? state.botRefs[chatKey] : [];
+  if (ref) list.push(ref);
+  if (id) list.push(id);
+  state.botRefs[chatKey] = [...new Set(list)].slice(-200);
+  saveState();
+}
+
 async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
-  return qqApi(
+  const data = await qqApi(
     "POST",
     qqMessageApiPath(chatType, target),
     {
@@ -1008,46 +1147,60 @@ async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
     },
     { timeoutMs: 120000 },
   );
+  recordBotRef(chatType, target, data);
+  return data;
 }
 async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   const mentionOpenid =
     chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
   if (chatType === "group" && mentionOpenid) {
     try {
-      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
         msg_type: 2,
         markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
         msg_id: msgId,
         msg_seq: seq,
       });
+      recordBotRef(chatType, target, data);
+      return data;
     } catch (e) {
       log("warn", `Markdown @ 消息发送失败，改用纯文本：${e.message}`);
       const prefix = opts.userName ? `@${opts.userName} ` : "";
-      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
         msg_type: 0,
         content: prefix + content,
         msg_id: msgId,
         msg_seq: seq,
       });
+      recordBotRef(chatType, target, data);
+      return data;
     }
   }
-  return qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content, msg_id: msgId, msg_seq: seq });
+  const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content, msg_id: msgId, msg_seq: seq });
+  recordBotRef(chatType, target, data);
+  return data;
 }
 async function sendQQActive(chatType, target, content, opts = {}) {
   const mentionOpenid = chatType === "group" && opts.mentionOpenid ? opts.mentionOpenid : "";
   if (chatType === "group" && mentionOpenid) {
     try {
-      return await qqApi("POST", qqMessageApiPath(chatType, target), {
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
         msg_type: 2,
         markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
       });
+      recordBotRef(chatType, target, data);
+      return data;
     } catch (e) {
       log("warn", `Markdown @ 主动消息发送失败，改用纯文本：${e.message}`);
       const prefix = opts.userName ? `@${opts.userName} ` : "";
-      return await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
+      recordBotRef(chatType, target, data);
+      return data;
     }
   }
-  return qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content });
+  const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content });
+  recordBotRef(chatType, target, data);
+  return data;
 }
 async function sendCommandReply(chatType, target, msgId, content, opts = {}) {
   const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
@@ -1753,19 +1906,26 @@ async function handleGroupFullMessage(d) {
   }
 
   const now = Date.now();
-  const selfMentioned = analysis.selfMentioned;
+  const quote = detectQuoteTarget(d, state.botRefs?.[chatKey] || []);
+  const selfMentioned = analysis.selfMentioned || quote.quotedBot;
   const matchedKeyword = findWakeKeyword(analysis.matchText);
   const keyword = Boolean(matchedKeyword);
+  if (quote.quotedBot) {
+    log("info", `群消息引用了机器人消息：msg_id=${msgId} group_openid=${groupOpenid}${matchedKeyword ? `（同时命中唤醒词「${matchedKeyword}」）` : ""}`);
+  } else if (quote.quotedOther) {
+    log("debug", `群消息引用的是其他消息：msg_id=${msgId} group_openid=${groupOpenid} ref=${quote.refMsgIdx}`);
+  }
   if (matchedKeyword) {
     log(
       "info",
-      `群消息命中唤醒词「${matchedKeyword}」：msg_id=${msgId} group_openid=${groupOpenid}${selfMentioned ? "（同时 @ 机器人）" : ""}`,
+      `群消息命中唤醒词「${matchedKeyword}」：msg_id=${msgId} group_openid=${groupOpenid}${selfMentioned ? "（同时 @ 机器人/引用机器人）" : ""}`,
     );
   }
   const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
   const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
   const mentionedOther =
     analysis.mentionedOther ||
+    quote.quotedOther ||
     isLiteralMentionOther(analysis.matchText, {
       selfNames: botUsername ? [botUsername] : [],
       wakeKeywords: runtimeCfg.wakeKeywords || [],
@@ -1780,14 +1940,17 @@ async function handleGroupFullMessage(d) {
   });
   const hasAttachments = Array.isArray(d?.attachments) && d.attachments.length > 0;
 
-  // 群全量消息中的本地固定指令：仅 @机器人 或命中唤醒词时触发，
+  // 群全量消息中的本地固定指令：仅 @机器人/引用机器人 或命中唤醒词时触发，
   // 且只使用剔除 mention 占位后的用户自写正文（@张三 不会触发「帮助」「查看队列」等）。
   if (selfMentioned || keyword) {
-    const localCmd = detectLocalCommand(analysis, {
-      commands: runtimeCfg.commands,
-      wakeKeywords: runtimeCfg.wakeKeywords || [],
-      requireWake: true,
-    });
+    const localCmd = detectLocalCommand(
+      selfMentioned === analysis.selfMentioned ? analysis : { ...analysis, selfMentioned },
+      {
+        commands: runtimeCfg.commands,
+        wakeKeywords: runtimeCfg.wakeKeywords || [],
+        requireWake: true,
+      },
+    );
     if (localCmd) {
       state.seen[msgId] = now;
       if (isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
@@ -2093,6 +2256,7 @@ async function handleActiveSend(body) {
   for (const part of parts) {
     try {
       const data = await qqApi("POST", apiPath, { msg_type: 0, content: part });
+      recordBotRef(chatType, target, data);
       sentIds.push(data?.id || "");
       log("info", `已主动发送 QQ ${chatType} 消息：target=${target} 长度=${part.length}`);
     } catch (e) {
@@ -2446,6 +2610,8 @@ process.on("uncaughtException", (e) => log("error", `未捕获异常：${e.stack
 process.on("unhandledRejection", (e) => log("error", `未处理的 Promise 拒绝：${e?.stack || e}`));
 
 loadState();
+cleanupOldAttachments();
+setInterval(cleanupOldAttachments, 6 * 60 * 60 * 1000).unref();
 server.on("error", (e) => {
   log("error", `本地回复接口启动失败（端口 ${cfg.replyPort}）：${e.message}`);
   process.exit(1);
