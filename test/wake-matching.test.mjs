@@ -5,6 +5,7 @@ import {
   classifyMessage,
   detectLocalCommand,
   detectQuoteTarget,
+  extractQuotedContent,
   isDuplicateTaskRequest,
   isLiteralMentionOther,
   isRealGroupWakeReason,
@@ -465,6 +466,33 @@ test("引用消息识别：ref_msg_idx 命中机器人消息才算引用机器�
   };
   assert.equal(parseMessageScene(fallback).refMsgIdx, "REFIDX_ref==");
   assert.equal(detectQuoteTarget(fallback, ["REFIDX_ref=="]).quotedBot, true);
+});
+
+test("引用消息原文提取：支持 text/嵌套/附件并截断", () => {
+  const d = {
+    message_type: 103,
+    content: "这个怎么处理？",
+    msg_elements: [{ msg_idx: "REFIDX_a==", message_type: 103, content: "每天坚持阅读半小时" }],
+    message_scene: { ext: ["ref_msg_idx=REFIDX_a==", "msg_idx=REFIDX_b=="] },
+  };
+  assert.equal(extractQuotedContent(d), "每天坚持阅读半小时");
+  const noQuote = { content: "普通消息", message_scene: { ext: ["msg_idx=REFIDX_b=="] } };
+  assert.equal(extractQuotedContent(noQuote), "");
+  const nested = {
+    message_type: 103,
+    message_scene: { ext: ["ref_msg_idx=REFIDX_x=="] },
+    msg_elements: [
+      { content: "外层引用" },
+      { msg_elements: [{ content: "嵌套引用" }], attachments: [{ filename: "a.pdf" }] },
+    ],
+  };
+  assert.equal(extractQuotedContent(nested), "外层引用\n嵌套引用\n[附件: a.pdf]");
+  const long = {
+    message_type: 103,
+    message_scene: { ext: ["ref_msg_idx=REFIDX_x=="] },
+    msg_elements: [{ content: "一二三四五六七八九十".repeat(5) }],
+  };
+  assert.equal(extractQuotedContent(long, { maxLength: 20 }), `${"一二三四五六七八九十".repeat(2)}…`);
 });
 
 test("纯文本 @群友 不触发续聊；@机器人/@唤醒词 不误判", () => {

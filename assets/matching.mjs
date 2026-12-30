@@ -255,6 +255,39 @@ export function detectQuoteTarget(d, botRefs = []) {
   return { quoted: true, quotedBot, quotedOther: !quotedBot, refMsgIdx: scene.refMsgIdx };
 }
 
+// 提取引用消息的原文（来自 msg_elements，支持嵌套；没有引用时返回空字符串）
+export function extractQuotedContent(d, { maxLength = 2000 } = {}) {
+  const scene = parseMessageScene(d);
+  if (!scene.refMsgIdx && Number(d?.message_type) !== 103) return "";
+  const out = [];
+  const walk = (list) => {
+    for (const el of Array.isArray(list) ? list : []) {
+      if (!el) continue;
+      const text = String(el.content ?? "").trim();
+      if (text) out.push(text);
+      if (Array.isArray(el.msg_elements) && el.msg_elements.length) walk(el.msg_elements);
+      if (Array.isArray(el.attachments) && el.attachments.length) {
+        const names = el.attachments
+          .map((a) => String(a?.filename || a?.content_type || "").trim())
+          .filter(Boolean);
+        if (names.length) out.push(`[附件: ${names.join("、")}]`);
+      }
+    }
+  };
+  walk(d?.msg_elements);
+  const unique = [];
+  const seen = new Set();
+  for (const item of out) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    unique.push(item);
+  }
+  let text = unique.join("\n").trim();
+  const limit = Math.max(20, Number(maxLength) || 2000);
+  if (text.length > limit) text = `${text.slice(0, limit)}…`;
+  return text;
+}
+
 function mentionNickname(mention) {
   return String(mention?.member_nickname || mention?.username || "").trim();
 }

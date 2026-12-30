@@ -13,6 +13,8 @@ const CONFIG_INPUT_IDS = [
   "maxReplyChars",
   "taskTimeoutMinutes",
   "maxQueueLength",
+  "maxAttachmentMB",
+  "attachmentRetentionDays",
   "orcaCliPath",
 ];
 
@@ -22,6 +24,8 @@ const ADVANCED_DEFAULTS = {
   maxReplyChars: 1500,
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
+  maxAttachmentMB: 50,
+  attachmentRetentionDays: 7,
   autoStart: true,
   orcaCliPath: "",
 };

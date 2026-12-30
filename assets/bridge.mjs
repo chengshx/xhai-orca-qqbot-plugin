@@ -14,6 +14,7 @@ import {
   classifyMessage,
   detectLocalCommand,
   detectQuoteTarget,
+  extractQuotedContent,
   isDuplicateTaskRequest,
   isLiteralMentionOther,
   isRealGroupWakeReason,
@@ -77,6 +78,8 @@ const cfg = {
   maxRepliesPerMessage: 5,
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
+  maxAttachmentMB: 50,
+  attachmentRetentionDays: 7,
   logFile: "logs/bridge.log",
   stateFile: "state.json",
   debug: false,
@@ -558,8 +561,10 @@ function refreshRuntimeConfig() {
 
 // ---------- 入站附件下载 ----------
 const INBOUND_ATTACHMENTS_DIR = path.join(configDir, "attachments");
-const INBOUND_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
-const INBOUND_ATTACHMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const INBOUND_ATTACHMENT_MAX_MB = Math.min(200, Math.max(1, Number(cfg.maxAttachmentMB) || 50));
+const INBOUND_ATTACHMENT_MAX_BYTES = INBOUND_ATTACHMENT_MAX_MB * 1024 * 1024;
+const INBOUND_ATTACHMENT_RETENTION_DAYS = Math.min(90, Math.max(1, Number(cfg.attachmentRetentionDays) || 7));
+const INBOUND_ATTACHMENT_TTL_MS = INBOUND_ATTACHMENT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 function safeAttachmentName(name, fallback) {
   const cleaned = String(name || "")
     .replace(/[\\/:*?"<>|\r\n\t]/g, "_")
@@ -599,15 +604,38 @@ async function downloadInboundAttachment(att, { msgId, index }) {
   const url = String((isVoice ? att?.voice_wav_url || att?.url : att?.url) || "").trim();
   if (!url) return { kind: "failed", name: displayName, error: "缺少下载链接" };
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    let res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(30000) });
+    if (!res.ok && (res.status === 401 || res.status === 403)) {
+      // QQ 附件 URL 偶尔需要机器人 AccessToken；仅对 QQ 域名重试，避免向第三方泄露 token
+      let host = "";
+      try {
+        host = new URL(url).hostname.toLowerCase();
+      } catch {
+        /* ignore */
+      }
+      if (/(^|\.)qq\.com(\.cn)?$/.test(host)) {
+        try {
+          const token = await getAccessToken();
+          res = await fetch(url, {
+            redirect: "follow",
+            headers: { Authorization: `QQBot ${token}` },
+            signal: AbortSignal.timeout(30000),
+          });
+        } catch {
+          /* 保留原始 HTTP 错误 */
+        }
+      }
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const declared = Number(res.headers.get("content-length") || 0);
     if (declared > INBOUND_ATTACHMENT_MAX_BYTES) {
-      throw new Error(`文件过大（${Math.round(declared / 1024 / 1024)}MB，上限 50MB）`);
+      throw new Error(`文件过大（${Math.round(declared / 1024 / 1024)}MB，上限 ${INBOUND_ATTACHMENT_MAX_MB}MB）`);
     }
     const buf = Buffer.from(await res.arrayBuffer());
     if (!buf.length) throw new Error("下载内容为空");
-    if (buf.length > INBOUND_ATTACHMENT_MAX_BYTES) throw new Error("文件过大（超过 50MB 上限）");
+    if (buf.length > INBOUND_ATTACHMENT_MAX_BYTES) {
+      throw new Error(`文件过大（超过 ${INBOUND_ATTACHMENT_MAX_MB}MB 上限）`);
+    }
     await fs.promises.mkdir(INBOUND_ATTACHMENTS_DIR, { recursive: true });
     const hash = crypto.createHash("sha1").update(`${msgId}:${index}:${url}`).digest("hex").slice(0, 10);
     const safeName = safeAttachmentName(displayName, defaultName);
@@ -635,7 +663,12 @@ async function buildInboundAttachmentNotes(attachments, { msgId }) {
     if (!item) continue;
     if (item.kind === "voice-asr") {
       notes.push(`[语音转写: ${truncate(item.asr, 1000)}]`);
-    } else if (item.kind === "file" || item.kind === "voice-file") {
+    } else if (item.kind === "voice-file") {
+      const typePart = item.contentType ? `，类型 ${item.contentType}` : "";
+      notes.push(
+        `[语音消息（无转写文本）: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`,
+      );
+    } else if (item.kind === "file") {
       const typePart = item.contentType ? `，类型 ${item.contentType}` : "";
       notes.push(`[附件内容: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`);
     } else if (item.kind === "failed") {
@@ -774,6 +807,11 @@ async function handleMessage(chatType, d, opts = {}) {
     content = `${content}${content ? "\n" : ""}${suffix}`.trim();
     matchText = `${matchText}${matchText ? "\n" : ""}${suffix}`.trim();
   }
+  // 引用消息原文只给 Orca 做上下文，不参与唤醒词匹配/任务分类
+  const quotedText = extractQuotedContent(d);
+  if (quotedText && !content.includes(quotedText)) {
+    content = `[引用消息: ${quotedText}]${content ? `\n${content}` : ""}`;
+  }
   if (!content) content = "(空消息)";
 
   if (!isChatAllowed(chatKey)) {
@@ -829,7 +867,23 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  if (attachments.length) {
+  const wakeKeywords = runtimeCfg.wakeKeywords || [];
+  const classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
+  let duplicateTask = false;
+  if (classification.lane === "task") {
+    const dedupKey = taskDedupKey(matchText, wakeKeywords);
+    classification.dedupKey = dedupKey;
+    const existing = [
+      state.activeTasks[chatKey]?.task,
+      ...(Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : []),
+    ].filter(Boolean);
+    duplicateTask = existing.some(
+      (t) => t.userOpenid === userOpenid && isDuplicateTaskRequest(t.dedupKey, dedupKey),
+    );
+  }
+
+  // 重复任务不再下载附件，直接交给 enqueueTask 回复「已在排队/处理中」
+  if (attachments.length && !duplicateTask) {
     const notes = await buildInboundAttachmentNotes(attachments, { msgId });
     if (notes.length) content = `${content}${content ? "\n" : ""}${notes.join("\n")}`.trim();
   }
@@ -847,10 +901,8 @@ async function handleMessage(chatType, d, opts = {}) {
     content,
     timestamp: d?.timestamp ? String(d.timestamp) : new Date().toISOString(),
   };
-  const wakeKeywords = runtimeCfg.wakeKeywords || [];
-  const classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
   if (classification.lane === "task") {
-    norm.dedupKey = taskDedupKey(matchText, wakeKeywords);
+    norm.dedupKey = classification.dedupKey || "";
     await enqueueTask(norm, classification);
   } else {
     await dispatchImmediate(norm, classification);
