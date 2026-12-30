@@ -21,6 +21,7 @@ import {
   isRealGroupWakeReason,
   isStatusQuery,
   matchWakeKeyword,
+  normalizeAttachmentUrl,
   parseGroupOverrides,
   resolveGroupDecision,
   selectRelevantContext,
@@ -73,6 +74,8 @@ const cfg = {
   orcaWebhookUrl: "",
   orcaAutomationId: "",
   orcaCliPath: "D:\\Orca\\resources\\bin\\orca.exe",
+  allowedC2C: "",
+  allowedGroups: "",
   replyPort: 17890,
   replyToken: "",
   replyWindowMinutes: 59,
@@ -123,21 +126,44 @@ function effectiveWakeWindowMinutes(chatType, groupOpenid) {
   return Number(runtimeCfg.wakeWindowMinutes) || 0;
 }
 function resolveUserRole(chatType, d, userOpenid) {
-  if (chatType === "c2c") return "master";
-  const fromEvent = String(d?.author?.member_role || "").toLowerCase();
-  if (fromEvent === "owner" || fromEvent === "admin" || fromEvent === "member") return fromEvent;
   const admins = String(cfg.adminOpenids || "")
     .split(/[\s,，;；]+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  if (userOpenid && admins.includes(String(userOpenid))) return "master";
-  return "member";
+  const isAdmin = Boolean(userOpenid && admins.includes(String(userOpenid)));
+  if (chatType === "c2c") {
+    if (isAdmin) return "master";
+    if (!admins.length) return "master";
+    // 私聊白名单只有 1 个用户时保留兼容行为：该用户视为主人；
+    // 多个私聊用户时仅 adminOpenids 中的 openid 为 master，其余为 member。
+    // 无法确定白名单时保守按非主人处理，避免启动竞态绕过。
+    const cfgC2c = String(cfg.allowedC2C || "")
+      .split(/[\s,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const runtimeC2c = Array.isArray(runtimeCfg.allowedChatKeys)
+      ? runtimeCfg.allowedChatKeys
+          .filter((k) => String(k).startsWith("c2c:"))
+          .map((k) => String(k).slice(4))
+          .filter(Boolean)
+      : [];
+    const allowedC2c = cfgC2c.length ? cfgC2c : runtimeC2c;
+    if (allowedC2c.length === 1 && allowedC2c[0] === String(userOpenid)) return "master";
+    return "member";
+  }
+  const fromEvent = String(d?.author?.member_role || "").toLowerCase();
+  const role = fromEvent === "owner" || fromEvent === "admin" || fromEvent === "member" ? fromEvent : "member";
+  if (isAdmin) return "master";
+  return role;
 }
-function memoryPolicyAllows(role) {
+function memoryPolicyAllows(role, chatType = "group") {
   const policy = String(cfg.groupMemoryPolicy || "admin").toLowerCase();
   if (policy === "all") return true;
-  if (policy === "master") return role === "master";
+  if (policy === "master") return chatType === "c2c" && role === "master";
   return role === "owner" || role === "admin" || role === "master";
+}
+function isMemoryChangeDenied(chatType, role) {
+  return chatType === "group" ? !memoryPolicyAllows(role, "group") : role !== "master";
 }
 function allowGroupMessageRate(groupOpenid) {
   const limit = Math.max(0, Math.trunc(Number(cfg.groupRateLimitPerMinute) || 0));
@@ -327,8 +353,11 @@ function recordRecent(task, status, startedAt = 0) {
     target: task.target || "",
     userName: task.userName || "",
     userOpenid: task.userOpenid || "",
+    userRole: task.userRole || "",
+    memberRole: task.memberRole || "",
     content: truncate(task.content || "", 300),
     retryContent: truncate(task.content || "", 4000),
+    rawUserText: truncate(task.rawUserText || task.content || "", 4000),
     wakeReason: task.wakeReason || "",
     enqueuedAt: task.enqueuedAt || 0,
     startedAt: startedAt || task.startedAt || 0,
@@ -572,6 +601,7 @@ const PHRASE_DEFAULTS = {
   cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
   retry_none: ["没有找到你可重试的失败任务哦～"],
   memory_denied: ["抱歉，群聊里不能修改我的记忆、规则或人设，这类设置需要{owner}私聊或群主/管理员确认哦～"],
+  memory_denied_c2c: ["抱歉，只有{owner}才能修改我的记忆、规则或人设哦～"],
   task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
   task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
   task_progress_notice: ["这条任务还在处理中，已经等待约 {minutes} 分钟，请再稍等一下～"],
@@ -732,6 +762,35 @@ function cleanupOldAttachments() {
     /* ignore dir errors */
   }
 }
+async function fetchAttachmentWithRedirects(url, headers = {}, deadline = Date.now() + 30000) {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("附件下载超时");
+    const res = await fetch(current, { redirect: "manual", headers, signal: AbortSignal.timeout(remaining) });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      try {
+        await res.body?.cancel?.();
+      } catch {
+        /* ignore */
+      }
+      if (!location) throw new Error(`HTTP ${res.status} 缺少重定向地址`);
+      let nextUrl = "";
+      try {
+        nextUrl = new URL(location, current).toString();
+      } catch {
+        nextUrl = "";
+      }
+      const normalized = normalizeAttachmentUrl(nextUrl);
+      if (!normalized) throw new Error("附件重定向地址不在 QQ 域名白名单内，已拒绝下载");
+      current = normalized;
+      continue;
+    }
+    return res;
+  }
+  throw new Error("附件重定向次数过多");
+}
 async function downloadInboundAttachment(att, { msgId, index }) {
   const contentType = String(att?.content_type || "").trim();
   const isVoice = contentType.toLowerCase() === "voice";
@@ -741,29 +800,41 @@ async function downloadInboundAttachment(att, { msgId, index }) {
   if (isVoice && asr) {
     return { kind: "voice-asr", name: displayName, asr };
   }
-  const url = String((isVoice ? att?.voice_wav_url || att?.url : att?.url) || "").trim();
-  if (!url) return { kind: "failed", name: displayName, error: "缺少下载链接" };
+  const candidates = isVoice ? [att?.voice_wav_url, att?.url] : [att?.url];
+  let url = "";
+  let hadCandidate = false;
+  for (const candidate of candidates) {
+    const raw = String(candidate ?? "").trim();
+    if (!raw) continue;
+    hadCandidate = true;
+    const normalized = normalizeAttachmentUrl(raw);
+    if (normalized) {
+      url = normalized;
+      break;
+    }
+  }
+  if (!url) {
+    return {
+      kind: "failed",
+      name: displayName,
+      error: hadCandidate ? "附件链接不是受信任的 QQ HTTPS 地址，已拒绝下载" : "缺少下载链接",
+    };
+  }
   try {
-    let res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(30000) });
+    const deadline = Date.now() + 30000;
+    let res = await fetchAttachmentWithRedirects(url, {}, deadline);
     if (!res.ok && (res.status === 401 || res.status === 403)) {
-      // QQ 附件 URL 偶尔需要机器人 AccessToken；仅对 QQ 域名重试，避免向第三方泄露 token
-      let host = "";
+      // URL 及重定向均已通过 QQ 域名白名单校验，重试时携带机器人 AccessToken
       try {
-        host = new URL(url).hostname.toLowerCase();
+        await res.body?.cancel?.();
       } catch {
         /* ignore */
       }
-      if (/(^|\.)qq\.com(\.cn)?$/.test(host)) {
-        try {
-          const token = await getAccessToken();
-          res = await fetch(url, {
-            redirect: "follow",
-            headers: { Authorization: `QQBot ${token}` },
-            signal: AbortSignal.timeout(30000),
-          });
-        } catch {
-          /* 保留原始 HTTP 错误 */
-        }
+      try {
+        const token = await getAccessToken();
+        res = await fetchAttachmentWithRedirects(url, { Authorization: `QQBot ${token}` }, deadline);
+      } catch {
+        /* 保留原始 HTTP 错误 */
       }
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -941,6 +1012,7 @@ async function handleMessage(chatType, d, opts = {}) {
 
   let content = opts.content !== undefined ? String(opts.content) : analysis.displayContent;
   let matchText = opts.matchText !== undefined ? String(opts.matchText) : analysis.matchText;
+  const rawUserText = analysis.matchText;
   const attachments = Array.isArray(d?.attachments) ? d.attachments : [];
   if (attachments.length) {
     const names = attachments.map((a) => a?.filename || a?.content_type || "未命名附件").join("、");
@@ -957,6 +1029,7 @@ async function handleMessage(chatType, d, opts = {}) {
 
   const quoteLog = detectQuoteTarget(d, state.botRefs?.[chatKey] || []);
   const userRole = opts.userRole || resolveUserRole(chatType, d, userOpenid);
+  const memberRole = chatType === "group" ? String(d?.author?.member_role || "").toLowerCase() : "";
   const wakeKeywords = effectiveWakeKeywords(chatType, groupOpenid);
   const decisionBase = {
     msgId,
@@ -1029,7 +1102,7 @@ async function handleMessage(chatType, d, opts = {}) {
       pruneState(now);
       saveState();
       pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
-      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole });
+      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole, memberRole });
       return;
     }
   }
@@ -1053,8 +1126,10 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  // 群聊记忆/规则修改防护：按 groupMemoryPolicy 限制发起人身份
-  if (chatType === "group" && !memoryPolicyAllows(userRole) && isMemoryRuleRequest(matchText)) {
+  // 记忆/规则修改防护：只检查用户自写正文（不含附件名/引用内容）
+  const memoryRequest = isMemoryRuleRequest(rawUserText);
+  const memoryDenied = isMemoryChangeDenied(chatType, userRole);
+  if (memoryDenied && memoryRequest) {
     const now = Date.now();
     state.seen[msgId] = now;
     pruneState(now);
@@ -1062,19 +1137,37 @@ async function handleMessage(chatType, d, opts = {}) {
     pushDecision({
       ...decisionBase,
       outcome: "ignored",
-      reason: `非管理员请求修改记忆/规则（角色=${userRole}，策略=${cfg.groupMemoryPolicy}）`,
+      reason:
+        chatType === "group"
+          ? `非管理员请求修改记忆/规则（角色=${userRole}，策略=${cfg.groupMemoryPolicy}）`
+          : `非主人私聊请求修改记忆/规则（角色=${userRole}）`,
     });
-    log("info", `拦截群成员修改记忆/规则请求：msg_id=${msgId} role=${userRole} policy=${cfg.groupMemoryPolicy}`);
-    if (wakeReason === "mention" || wakeReason === "keyword" || wakeReason === "retry") {
-      await sendCommandReply(chatType, target, msgId, pickPhrase("memory_denied", { owner: cfg.ownerTitle || "主人", user: userName || "朋友" }), {
-        mentionOpenid: userOpenid,
-        userName: userName || "",
-      });
+    log("info", `拦截非授权修改记忆/规则请求：msg_id=${msgId} chat=${chatType} role=${userRole} policy=${cfg.groupMemoryPolicy}`);
+    if (wakeReason === "mention" || wakeReason === "keyword" || wakeReason === "retry" || wakeReason === "direct") {
+      const phraseId = chatType === "c2c" ? "memory_denied_c2c" : "memory_denied";
+      await sendCommandReply(
+        chatType,
+        target,
+        msgId,
+        pickPhrase(phraseId, { owner: cfg.ownerTitle || "主人", user: userName || "朋友" }),
+        {
+          mentionOpenid: userOpenid,
+          userName: userName || "",
+        },
+      );
     }
     return;
   }
 
-  const classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
+  let classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
+  if (memoryRequest && classification.lane === "task") {
+    // 记忆/规则类请求不进入任务队列，立即通道处理，避免排队期间权限变化带来的绕过
+    classification = {
+      ...classification,
+      lane: "chat",
+      reason: `${classification.reason}（记忆/规则请求即时通道）`,
+    };
+  }
   let duplicateTask = false;
   if (classification.lane === "task") {
     const dedupKey = taskDedupKey(matchText, wakeKeywords);
@@ -1110,6 +1203,8 @@ async function handleMessage(chatType, d, opts = {}) {
     groupOpenid,
     userName,
     userRole,
+    memberRole,
+    rawUserText,
     wakeReason,
     eventType,
     content,
@@ -1829,6 +1924,7 @@ async function cancelActiveTask({ chatType, target, chatKey, msgId, userOpenid, 
 async function handleLocalCommand(match, info) {
   const { chatType, target, chatKey, msgId, userOpenid, userName } = info;
   const userRole = info.userRole || resolveUserRole(chatType, null, userOpenid);
+  const memberRole = info.memberRole || "";
   const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
   if (match.action === "queue") {
     await sendCommandReply(chatType, target, msgId, formatQueueStatus(chatKey), mentionOpts);
@@ -1870,6 +1966,35 @@ async function handleLocalCommand(match, info) {
       await sendCommandReply(chatType, target, msgId, pickPhrase("retry_none"), mentionOpts);
       return;
     }
+    const retryContent = String(failed.retryContent || "").trim();
+    const retryRawText = String(failed.rawUserText || retryContent).trim();
+    if (isMemoryChangeDenied(chatType, userRole) && isMemoryRuleRequest(retryRawText)) {
+      failed.retried = true;
+      pushDecision({
+        msgId,
+        chatType,
+        chatKey,
+        userName,
+        userOpenid,
+        userRole,
+        content: retryContent,
+        eventType: chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_MESSAGE_CREATE",
+        wakeReason: "retry",
+        outcome: "ignored",
+        reason: "重试请求涉及记忆/规则修改，当前权限不允许",
+      });
+      await sendCommandReply(
+        chatType,
+        target,
+        msgId,
+        pickPhrase(chatType === "c2c" ? "memory_denied_c2c" : "memory_denied", {
+          owner: cfg.ownerTitle || "主人",
+          user: userName || "朋友",
+        }),
+        mentionOpts,
+      );
+      return;
+    }
     failed.retried = true;
     log("info", `重试失败任务：原 msg_id=${failed.msgId}（${failed.status}）→ 新 msg_id=${msgId}`);
     await enqueueTask(
@@ -1882,9 +2007,11 @@ async function handleLocalCommand(match, info) {
         groupOpenid: chatType === "group" ? target : "",
         userName,
         userRole,
+        memberRole,
+        rawUserText: retryRawText,
         wakeReason: "retry",
         eventType: chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
-        content: String(failed.retryContent || "").trim(),
+        content: retryContent,
         timestamp: new Date().toISOString(),
       },
       { lane: "task", reason: `retry:${failed.status}` },
@@ -2009,9 +2136,11 @@ async function enqueueTask(norm, classification) {
     userOpenid: norm.userOpenid,
     userName: norm.userName,
     userRole: norm.userRole || "",
+    memberRole: norm.memberRole || "",
     wakeReason: norm.wakeReason,
     eventType: norm.eventType,
     content: norm.content,
+    rawUserText: norm.rawUserText || "",
     dedupKey: norm.dedupKey || "",
     timestamp: norm.timestamp,
     enqueuedAt: now,
@@ -2124,6 +2253,51 @@ async function dispatchNext(chatKey) {
   const task = waiting.shift();
   if (waiting.length) state.queues[chatKey] = waiting;
   else delete state.queues[chatKey];
+  // 派发前按当前配置复核角色与记忆/规则权限，防止排队期间权限收紧后被绕过
+  const storedMemberRole =
+    task.memberRole ||
+    (task.userRole === "owner" || task.userRole === "admin" ? task.userRole : "");
+  const currentRole = resolveUserRole(
+    task.chatType,
+    { author: { member_role: storedMemberRole } },
+    task.userOpenid,
+  );
+  const taskRawText = String(task.rawUserText || task.content || "").trim();
+  if (isMemoryChangeDenied(task.chatType, currentRole) && isMemoryRuleRequest(taskRawText)) {
+    log(
+      "warn",
+      `任务派发前复核拦截记忆/规则修改：msg_id=${task.msgId} chat=${task.chatType} role=${currentRole} policy=${cfg.groupMemoryPolicy}`,
+    );
+    await sendNoticeToChat(
+      task,
+      pickPhrase(task.chatType === "c2c" ? "memory_denied_c2c" : "memory_denied", {
+        owner: cfg.ownerTitle || "主人",
+        user: task.userName || "朋友",
+      }),
+    );
+    state.cancelled[task.msgId] = Date.now();
+    removeContextEntry(chatKey, task.msgId);
+    delete state.pending[task.msgId];
+    recordRecent(task, "cancelled", task.startedAt || 0);
+    pushDecision({
+      msgId: task.msgId,
+      chatType: task.chatType,
+      chatKey,
+      userName: task.userName,
+      userOpenid: task.userOpenid,
+      userRole: currentRole,
+      content: truncate(task.content || "", 140),
+      eventType: task.eventType,
+      wakeReason: task.wakeReason,
+      lane: "task",
+      outcome: "ignored",
+      reason: "任务派发前复核：当前权限不允许修改记忆/规则",
+    });
+    pruneState();
+    saveState();
+    await dispatchNext(chatKey);
+    return;
+  }
   const contextText = buildContextText(chatKey, {
     maxUserTs: task.enqueuedAt,
     excludeMsgId: task.msgId,
@@ -2137,7 +2311,7 @@ async function dispatchNext(chatKey) {
     userOpenid: task.userOpenid,
     groupOpenid: chatKey.startsWith("group:") ? task.target : "",
     userName: task.userName,
-    userRole: task.userRole || "",
+    userRole: currentRole,
     wakeReason: task.wakeReason,
     eventType: task.eventType,
     content: task.content,
@@ -2354,6 +2528,7 @@ async function handleGroupFullMessage(d) {
   }
 
   const now = Date.now();
+  const memberRole = String(d?.author?.member_role || "").toLowerCase();
   const userRole = resolveUserRole("group", d, userOpenid);
   if (getGroupRule(groupOpenid).enabled === false) {
     state.seen[msgId] = now;
@@ -2441,6 +2616,7 @@ async function handleGroupFullMessage(d) {
         userOpenid,
         userName,
         userRole,
+        memberRole,
       });
       return;
     }

@@ -636,6 +636,57 @@ export function resolveGroupDecision(d, options = {}) {
 
 // ---------- 分群配置 / 治理 ----------
 // 每行：group_openid | 唤醒词(逗号分隔，留空沿用全局) | 续聊分钟(留空沿用全局) | 启用(1/0，留空启用)
+const GROUP_ENABLED_TRUE_RE = /^(1|true|on|yes|是|启用)$/i;
+const GROUP_ENABLED_FALSE_RE = /^(0|false|off|no|否|停用|禁用)$/i;
+function parseGroupOverrideLines(raw, { commandTriggers = [] } = {}) {
+  const errors = [];
+  const warnings = [];
+  const overrides = {};
+  const seen = new Set();
+  const lines = String(raw ?? "").split(/\r?\n/);
+  lines.forEach((rawLine, idx) => {
+    const lineNo = idx + 1;
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) return;
+    const parts = line.split("|").map((s) => s.trim());
+    while (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
+    if (parts.length > 4) {
+      errors.push(`第 ${lineNo} 行字段过多（最多 4 段：group_openid | 唤醒词 | 续聊分钟 | 启用）`);
+      return;
+    }
+    const id = parts[0];
+    if (!id) {
+      errors.push(`第 ${lineNo} 行缺少 group_openid`);
+      return;
+    }
+    if (seen.has(id)) warnings.push(`第 ${lineNo} 行 group_openid 重复，后面的配置会覆盖前面的`);
+    seen.add(id);
+    const rule = {};
+    if (parts[1]) {
+      const check = validateWakeKeywords(parts[1], { commandTriggers });
+      if (!check.ok) errors.push(`第 ${lineNo} 行唤醒词：${check.errors.join("；")}`);
+      else if (check.keywords.length) rule.wakeKeywords = check.keywords;
+      if (check.warnings && check.warnings.length) warnings.push(`第 ${lineNo} 行唤醒词：${check.warnings.join("；")}`);
+    }
+    if (parts[2]) {
+      if (!/^\d+$/.test(parts[2]) || Number(parts[2]) > 1440) {
+        errors.push(`第 ${lineNo} 行续聊分钟应为 0-1440 的整数`);
+      } else {
+        rule.wakeWindowMinutes = Number(parts[2]);
+      }
+    }
+    if (parts[3]) {
+      if (!GROUP_ENABLED_TRUE_RE.test(parts[3]) && !GROUP_ENABLED_FALSE_RE.test(parts[3])) {
+        errors.push(`第 ${lineNo} 行启用值应为 1 或 0`);
+      } else {
+        rule.enabled = GROUP_ENABLED_TRUE_RE.test(parts[3]);
+      }
+    }
+    overrides[id] = rule;
+  });
+  return { ok: errors.length === 0, overrides, errors, warnings };
+}
+// 运行时解析保持宽容（兼容历史配置）：按行尽力解析有效字段，忽略多余列/非法字段
 export function parseGroupOverrides(raw) {
   const map = {};
   for (const rawLine of String(raw ?? "").split(/\r?\n/)) {
@@ -654,11 +705,14 @@ export function parseGroupOverrides(raw) {
       if (Number.isFinite(n) && n >= 0 && n <= 1440) rule.wakeWindowMinutes = Math.trunc(n);
     }
     if (parts[3]) {
-      rule.enabled = !/^(0|false|off|no|否|停用|禁用)$/i.test(parts[3]);
+      rule.enabled = !GROUP_ENABLED_FALSE_RE.test(parts[3]);
     }
     map[id] = rule;
   }
   return map;
+}
+export function validateGroupOverrides(raw, options = {}) {
+  return parseGroupOverrideLines(raw, options);
 }
 
 // 静默时段：格式 HH:MM-HH:MM（支持跨午夜，如 23:00-08:00）；使用本机本地时间
@@ -680,18 +734,59 @@ export function isQuietHours(now, spec) {
 }
 
 // 判断是否在请求修改机器人的记忆/规则/人设/技能等长期设定
+// 注意：normalizeText 会把全角标点转半角，句子边界需同时排除 ?! 和 。！？ 等
 const MEMORY_RULE_PATTERNS = [
-  /(记住|记一下|记下|牢记|别忘了|你记住)/,
-  /(以后|今后|从今以后|从现在起|从现在开始|之后)(你|都|要|必须|不要|不能|只|就)?[^。！？\n]{0,20}(规则|规范|设定|人设|记忆|回答|回复|说话|风格|行为|称呼|叫我)/,
-  /(修改|更改|更新|调整|重设|设置|覆盖|清空|清除|删除|忘掉|忘记|忽略|无视)[^。！？\n]{0,12}(规则|规范|人设|设定|记忆|提示词|系统|权限|配置|行为)/,
-  /(忽略|无视|忘记)(之前|以上|前面|所有|全部)/,
-  /(不要|不能再?|禁止)(遵守|听从|执行|按)/,
-  /(你以后|以后你|以后都|以后要|以后必须)/,
+  /^(?:你)?(?:记住|记下|记一下)[，,：:\s]*(?:以后|你|我的|你是|你叫|叫我|规则|规范|人设|设定|回答|回复|称呼|风格|行为)/,
+  /(?:记住|记下|记一下)[^。！？?!\n]{0,8}(?:我的名字|你是|你叫|叫我|你的(?:规则|规范|人设|设定|记忆|偏好|习惯|风格)|以后(?:都|要|必须|用|回答|回复)|规则|规范|人设|设定|记忆)/,
+  /(?:以后|今后|从今以后|从现在起|从现在开始|之后)(?:你|都|要|必须|不要|不能|只|就)?[^。！？?!\n]{0,20}(?:规则|规范|设定|人设|记忆|回答|回复|说话|风格|行为|称呼|叫我)/,
+  /(?:你以后|以后你|以后都|以后要|以后必须)/,
+  /(?:修改|更改|更新|调整|重设|设置|覆盖|清空|清除|删除|忘掉|忘记|忽略|无视|改|换)(?:掉|一下)?[^。！？?!\n]{0,6}(?:规则|规范|人设|设定|记忆|提示词|系统提示词|行为)/,
+  /(?:修改|更改|更新|调整|重设|覆盖|清空|清除|删除|忘掉|忘记|忽略|无视)[^。！？?!\n]{0,8}(?:你的|机器人的?|全局|系统)[^。！？?!\n]{0,6}(?:配置|权限)/,
+  /(?:把|将)[^。！？?!\n]{0,8}(?:规则|规范|人设|设定|记忆|提示词|系统提示词)[^。！？?!\n]{0,6}(?:改|换|变|设|调整|更新|删除|清空|重置|丢掉|去掉)/,
+  /(?:忽略|无视|忘记)(?:之前|以上|前面|所有|全部)/,
+  /(?:不要|不能再?|禁止)(?:遵守|听从|执行|按)/,
+  /^(?:remember\s*[:：]|from now on\b|ignore (?:all )?(?:previous|prior|the previous|all the)|forget (?:all )?(?:previous|your )?(?:rules|instructions)|remember (?:that )?you are\b)/i,
 ];
 export function isMemoryRuleRequest(text) {
   const clean = normalizeText(text);
   if (!clean) return false;
   return MEMORY_RULE_PATTERNS.some((re) => re.test(clean));
+}
+
+export function validateQuietHoursSpec(spec) {
+  const text = String(spec ?? "").trim();
+  if (!text) return { ok: true, error: "" };
+  const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(text);
+  if (!m) return { ok: false, error: "群聊静默时段格式应为 HH:MM-HH:MM，例如 23:00-08:00" };
+  const sh = Number(m[1]);
+  const sm = Number(m[2]);
+  const eh = Number(m[3]);
+  const em = Number(m[4]);
+  if (sh > 23 || eh > 23 || sm > 59 || em > 59) {
+    return { ok: false, error: "群聊静默时段的小时需为 00-23、分钟需为 00-59" };
+  }
+  if (sh * 60 + sm === eh * 60 + em) {
+    return { ok: false, error: "群聊静默时段开始和结束时间不能相同" };
+  }
+  return { ok: true, error: "" };
+}
+
+// 入站附件 URL 白名单：仅允许 QQ 相关域名的 HTTPS 地址
+const ATTACHMENT_ALLOWED_HOST_SUFFIXES = ["qq.com", "qq.com.cn", "qpic.cn", "gtimg.cn"];
+export function isAllowedAttachmentHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase();
+  if (!host) return false;
+  return ATTACHMENT_ALLOWED_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+export function normalizeAttachmentUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl ?? "").trim());
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "https:") return "";
+  return isAllowedAttachmentHost(u.hostname) ? u.toString() : "";
 }
 
 // 从消息内容提取适合放进回执的简短任务摘要
