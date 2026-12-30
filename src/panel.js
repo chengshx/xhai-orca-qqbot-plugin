@@ -15,6 +15,7 @@ const CONFIG_INPUT_IDS = [
   "maxQueueLength",
   "maxAttachmentMB",
   "attachmentRetentionDays",
+  "taskProgressNotifyMinutes",
   "orcaCliPath",
 ];
 
@@ -26,6 +27,7 @@ const ADVANCED_DEFAULTS = {
   maxQueueLength: 20,
   maxAttachmentMB: 50,
   attachmentRetentionDays: 7,
+  taskProgressNotifyMinutes: 2,
   autoStart: true,
   orcaCliPath: "",
 };
@@ -705,7 +707,8 @@ function createCommandRow(cmd, { open = false } = {}) {
       : [
           { value: "queue", label: "任务队列" },
           { value: "progress", label: "任务进度" },
-          { value: "cancel", label: "取消排队" },
+          { value: "cancel", label: "取消排队/取消进行中" },
+          { value: "retry", label: "重试失败任务" },
           { value: "help", label: "指令帮助" },
           { value: "text", label: "随机回复（固定文本）" },
         ];

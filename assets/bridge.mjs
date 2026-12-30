@@ -80,6 +80,7 @@ const cfg = {
   maxQueueLength: 20,
   maxAttachmentMB: 50,
   attachmentRetentionDays: 7,
+  taskProgressNotifyMinutes: 2,
   logFile: "logs/bridge.log",
   stateFile: "state.json",
   debug: false,
@@ -259,6 +260,7 @@ function recordRecent(task, status, startedAt = 0) {
     userName: task.userName || "",
     userOpenid: task.userOpenid || "",
     content: truncate(task.content || "", 300),
+    retryContent: truncate(task.content || "", 4000),
     wakeReason: task.wakeReason || "",
     enqueuedAt: task.enqueuedAt || 0,
     startedAt: startedAt || task.startedAt || 0,
@@ -464,12 +466,15 @@ const PHRASE_DEFAULTS = {
   progress_title: ["📊 任务进度"],
   progress_empty: ["现在没有进行中的任务，最近也没有完成记录～"],
   cancel_success: ["好的，已经帮你取消这条排队啦～"],
+  cancel_active_success: ["好的，已经帮你取消这条正在处理的任务啦～"],
   cancel_active: ["这条已经在处理中了，撤不回来啦，等它跑完就好～"],
   cancel_none: ["你现在没有在排队的任务哦～"],
-  cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消排队哦～"],
+  cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消哦～"],
   cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
+  retry_none: ["没有找到你可重试的失败任务哦～"],
   task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
   task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
+  task_progress_notice: ["这条任务还在处理中，已经等待约 {minutes} 分钟，请再稍等一下～"],
   task_reply_missing: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"],
   help_title: ["📖 可用固定指令"],
   help_footer: ["私聊直接发送指令；群聊需 @我，或开启全量消息后发送唤醒词 + 指令；仅白名单会话生效。"],
@@ -499,15 +504,30 @@ function isChatAllowed(chatKey) {
   if (!list) return true;
   return list.includes(chatKey);
 }
+function ensureBuiltinRetryCommand(commands) {
+  const list = Array.isArray(commands) ? commands : [];
+  const hasRetry = list.some((c) => {
+    if (!c) return false;
+    if (c.action === "retry") return true;
+    return String(c.trigger || "")
+      .split(/[\n\r,，、]+/)
+      .map((s) => s.trim())
+      .some((t) => t === "重试" || t === "重试上次");
+  });
+  if (hasRetry) return list;
+  const retry = DEFAULT_LOCAL_COMMANDS.find((c) => c.action === "retry");
+  return retry ? [...list, { ...retry, replies: [...(retry.replies || [])] }] : list;
+}
 function applyRuntimeCfg(next) {
-  const sig = JSON.stringify(next);
+  const normalized = { ...next, commands: ensureBuiltinRetryCommand(next.commands) };
+  const sig = JSON.stringify(normalized);
   if (sig === runtimeCfgSignature) return;
-  runtimeCfg = next;
+  runtimeCfg = normalized;
   runtimeCfgSignature = sig;
   pruneBlockedAllowedChats(next.allowedChatKeys);
   log(
     "info",
-    `已加载「QQ 消息」卡片配置：唤醒词=${next.wakeKeywords.length ? next.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${next.wakeWindowMinutes} 分钟；白名单会话=${next.allowedChatKeys ? `${next.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}；固定指令=${Array.isArray(next.commands) ? next.commands.length : 0} 条`,
+    `已加载「QQ 消息」卡片配置：唤醒词=${normalized.wakeKeywords.length ? normalized.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${normalized.wakeWindowMinutes} 分钟；白名单会话=${normalized.allowedChatKeys ? `${normalized.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}；固定指令=${Array.isArray(normalized.commands) ? normalized.commands.length : 0} 条`,
   );
 }
 function refreshRuntimeConfig() {
@@ -909,7 +929,19 @@ async function handleMessage(chatType, d, opts = {}) {
   }
 }
 
-function buildPayload(norm, lane, contextText) {
+function queueSnapshot(chatKey, override = null) {
+  if (override) return override;
+  const activeTask = state.activeTasks?.[chatKey]?.task || null;
+  const waiting = Array.isArray(state.queues?.[chatKey]) ? state.queues[chatKey].length : 0;
+  return {
+    active: activeTask ? 1 : 0,
+    waiting,
+    active_task: activeTask ? previewText(activeTask.content || "", 80) : "",
+    active_user: activeTask?.userName || "",
+  };
+}
+function buildPayload(norm, lane, contextText, queue = null) {
+  const q = queueSnapshot(norm.chatKey, queue);
   return {
     connector: "qqbot",
     source: "qq",
@@ -925,6 +957,7 @@ function buildPayload(norm, lane, contextText) {
     content: norm.content,
     timestamp: norm.timestamp,
     context: contextText,
+    queue_state: `active=${q.active} waiting=${q.waiting} active_task=${q.active_task || ""} active_user=${q.active_user || ""}`,
   };
 }
 
@@ -1287,10 +1320,40 @@ function getWebhookCallStates() {
           if (!data?.ok) throw new Error(data?.error?.message || "orca webhooks calls 失败");
           const calls = data?.result?.calls || [];
           const map = new Map();
-          for (const c of calls) if (c?.callId) map.set(c.callId, c.state || "");
+          for (const c of calls) {
+            if (c?.callId) map.set(c.callId, { state: c.state || "", runId: c.runId || "" });
+          }
           resolve(map);
         } catch (e) {
           reject(e);
+        }
+      },
+    );
+  });
+}
+
+// 请求 Orca 取消一次自动化运行（仅标记该 run 结束；agent 若仍在工作由连接器拦截其后续回复）
+function cancelOrcaRun(runId) {
+  return new Promise((resolve) => {
+    if (!runId) return resolve({ ok: false, skipped: true, error: "缺少 runId" });
+    if (!cfg.orcaAutomationId) return resolve({ ok: false, skipped: true, error: "缺少 automationId" });
+    execFile(
+      cfg.orcaCliPath || "orca",
+      ["automations", "cancel-run", cfg.orcaAutomationId, "--run", runId, "--json"],
+      { timeout: 15000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8", windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          return resolve({
+            ok: false,
+            error: `${err.message}${stderr ? `：${String(stderr).slice(0, 200)}` : ""}`,
+          });
+        }
+        try {
+          const data = JSON.parse(stdout);
+          if (!data?.ok) return resolve({ ok: false, error: data?.error?.message || "cancel-run 失败" });
+          resolve({ ok: true, data });
+        } catch {
+          resolve({ ok: false, error: "cancel-run 输出不是 JSON" });
         }
       },
     );
@@ -1351,7 +1414,8 @@ async function buildTasksSnapshot() {
   const waiting = [];
   for (const [chatKey, active] of activeEntries) {
     const task = active.task || {};
-    const callState = String(callStates.get(active.callId) || active.callState || "").toLowerCase();
+    const callInfo = callStates.get(active.callId);
+    const callState = String(callInfo?.state || active.callState || "").toLowerCase();
     const fallbackState = String(active.status || "").toLowerCase();
     const category = RUNNING_CALL_STATES.has(callState || fallbackState) ? "running" : "waiting";
     const startedAt = active.startedAt || task.enqueuedAt || now;
@@ -1538,6 +1602,35 @@ function formatHelpText() {
   lines.push(pickPhrase("help_footer"));
   return lines.join("\n");
 }
+async function cancelActiveTask({ chatType, target, chatKey, msgId, userOpenid, userName }, active) {
+  const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
+  const task = active?.task || {};
+  let runId = String(active?.runId || "");
+  if (!runId && active?.callId) {
+    try {
+      const states = await getWebhookCallStates();
+      runId = String(states.get(active.callId)?.runId || "");
+    } catch (e) {
+      log("warn", `查询 Orca runId 失败：${e.message}`);
+    }
+  }
+  if (runId) {
+    const result = await cancelOrcaRun(runId);
+    if (result.ok) {
+      log("info", `已请求 Orca cancel-run：run=${runId} msg_id=${task.msgId}`);
+    } else {
+      log("warn", `Orca cancel-run 失败（仍本地取消）：${result.error}`);
+    }
+  } else if (active?.callId) {
+    log("warn", `未找到 Orca runId，仅本地取消任务：msg_id=${task.msgId} callId=${active.callId}`);
+  }
+  if (task.msgId) state.cancelled[task.msgId] = Date.now();
+  pruneState();
+  saveState();
+  await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_active_success"), mentionOpts);
+  await finishTask(chatKey, "cancelled");
+}
+
 async function handleLocalCommand(match, info) {
   const { chatType, target, chatKey, msgId, userOpenid, userName } = info;
   const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
@@ -1565,12 +1658,67 @@ async function handleLocalCommand(match, info) {
     log("info", `已回复固定指令（随机文案）：${previewText(rendered, 30)}`);
     return;
   }
+  if (match.action === "retry") {
+    const retryable = new Set(["failed", "timeout", "missed", "refused", "unverifiable", "unavailable"]);
+    const recent = Array.isArray(state.recentTasks) ? state.recentTasks : [];
+    const failed = recent.find(
+      (r) =>
+        r &&
+        !r.retried &&
+        r.chatKey === chatKey &&
+        r.userOpenid === userOpenid &&
+        retryable.has(String(r.status || "")) &&
+        String(r.retryContent || "").trim(),
+    );
+    if (!failed) {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("retry_none"), mentionOpts);
+      return;
+    }
+    failed.retried = true;
+    log("info", `重试失败任务：原 msg_id=${failed.msgId}（${failed.status}）→ 新 msg_id=${msgId}`);
+    await enqueueTask(
+      {
+        msgId,
+        chatType,
+        target,
+        chatKey,
+        userOpenid,
+        groupOpenid: chatType === "group" ? target : "",
+        userName,
+        wakeReason: "retry",
+        eventType: chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
+        content: String(failed.retryContent || "").trim(),
+        timestamp: new Date().toISOString(),
+      },
+      { lane: "task", reason: `retry:${failed.status}` },
+    );
+    return;
+  }
   if (match.action === "cancel") {
     const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
     const active = state.activeTasks[chatKey];
     const offset = active ? 1 : 0;
-    let idx = -1;
+    const cancelQueuedAt = async (idx) => {
+      const [removed] = waiting.splice(idx, 1);
+      if (waiting.length) state.queues[chatKey] = waiting;
+      else delete state.queues[chatKey];
+      removeContextEntry(chatKey, removed.msgId);
+      delete state.pending[removed.msgId];
+      recordRecent(removed, "cancelled");
+      pruneState();
+      saveState();
+      log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
+      await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_success"), mentionOpts);
+    };
+    const cancelActive = async () => {
+      if (active?.task?.userOpenid !== userOpenid) {
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
+        return;
+      }
+      await cancelActiveTask({ chatType, target, chatKey, msgId, userOpenid, userName }, active);
+    };
     if (match.index === null) {
+      let idx = -1;
       for (let i = waiting.length - 1; i >= 0; i--) {
         if (waiting[i].userOpenid === userOpenid) {
           idx = i;
@@ -1578,40 +1726,35 @@ async function handleLocalCommand(match, info) {
         }
       }
       if (idx < 0) {
-        const activeMine = active?.task?.userOpenid === userOpenid;
-        await sendCommandReply(chatType, target, msgId, activeMine ? pickPhrase("cancel_active") : pickPhrase("cancel_none"), mentionOpts);
+        if (active?.task?.userOpenid === userOpenid) {
+          await cancelActive();
+          return;
+        }
+        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_none"), mentionOpts);
         return;
       }
-    } else {
-      const pos = match.index;
-      if (pos <= 0 || pos > offset + waiting.length) {
-        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
-        return;
-      }
-      if (active && pos === 1) {
-        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_active"), mentionOpts);
-        return;
-      }
-      idx = pos - offset - 1;
-      if (idx < 0 || idx >= waiting.length) {
-        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
-        return;
-      }
-      if (waiting[idx].userOpenid !== userOpenid) {
-        await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
-        return;
-      }
+      await cancelQueuedAt(idx);
+      return;
     }
-    const [removed] = waiting.splice(idx, 1);
-    if (waiting.length) state.queues[chatKey] = waiting;
-    else delete state.queues[chatKey];
-    removeContextEntry(chatKey, removed.msgId);
-    delete state.pending[removed.msgId];
-    recordRecent(removed, "cancelled");
-    pruneState();
-    saveState();
-    log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
-    await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_success"), mentionOpts);
+    const pos = match.index;
+    if (pos <= 0 || pos > offset + waiting.length) {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
+      return;
+    }
+    if (active && pos === 1) {
+      await cancelActive();
+      return;
+    }
+    const idx = pos - offset - 1;
+    if (idx < 0 || idx >= waiting.length) {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
+      return;
+    }
+    if (waiting[idx].userOpenid !== userOpenid) {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
+      return;
+    }
+    await cancelQueuedAt(idx);
   }
 }
 
@@ -1800,7 +1943,12 @@ async function dispatchNext(chatKey) {
     content: task.content,
     timestamp: task.timestamp,
   };
-  const payload = buildPayload(norm, "task", contextText);
+  const payload = buildPayload(norm, "task", contextText, {
+    active: 1,
+    waiting: Array.isArray(waiting) ? waiting.length : 0,
+    active_task: previewText(task.content || "", 80),
+    active_user: task.userName || "",
+  });
   state.activeTasks[chatKey] = { task, callId: "", startedAt: Date.now() };
   pruneState();
   saveState();
@@ -1849,6 +1997,11 @@ async function finishTask(chatKey, status) {
     removeContextEntry(chatKey, task.msgId);
     delete state.pending[task.msgId];
     log("warn", `排队任务被忽略：msg_id=${task.msgId} chat_key=${chatKey}`);
+  } else if (status === "cancelled") {
+    state.cancelled[task.msgId] = Date.now();
+    removeContextEntry(chatKey, task.msgId);
+    delete state.pending[task.msgId];
+    log("info", `任务已取消：msg_id=${task.msgId} chat_key=${chatKey}`);
   } else if (status === "timeout") {
     state.cancelled[task.msgId] = Date.now();
     log("warn", `排队任务超时：msg_id=${task.msgId} chat_key=${chatKey}`);
@@ -1882,9 +2035,16 @@ async function pollActiveTask(chatKey) {
     return;
   }
   let callState = "";
+  let callRunId = "";
   try {
     const states = await getWebhookCallStates();
-    callState = states.get(active.callId) || "";
+    const info = states.get(active.callId);
+    callState = String(info?.state || "");
+    callRunId = String(info?.runId || "");
+    if (callRunId && active.runId !== callRunId) {
+      active.runId = callRunId;
+      saveState();
+    }
   } catch (e) {
     log("warn", `查询 Orca 任务状态失败：${e.message}`);
     scheduleTaskPoll(chatKey, 5000);
@@ -1897,6 +2057,20 @@ async function pollActiveTask(chatKey) {
   if (TERMINAL_CALL_STATES.has(callState)) {
     await finishTask(chatKey, callState === "completed" ? "completed" : callState);
     return;
+  }
+  const notifyMinutes = Math.min(60, Math.max(0, Number(cfg.taskProgressNotifyMinutes) || 0));
+  if (notifyMinutes > 0 && !active.progressNotified) {
+    const elapsed = Date.now() - (active.startedAt || 0);
+    if (elapsed >= notifyMinutes * 60 * 1000) {
+      active.progressNotified = true;
+      saveState();
+      const minutes = Math.max(1, Math.round(elapsed / 60000));
+      log("info", `发送长任务进度提醒：msg_id=${active.task?.msgId} 已运行约 ${minutes} 分钟`);
+      await sendNoticeToChat(
+        active.task,
+        pickPhrase("task_progress_notice", { minutes, user: active.task?.userName || "朋友" }),
+      );
+    }
   }
   scheduleTaskPoll(chatKey, 2500);
 }

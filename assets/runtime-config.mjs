@@ -6,10 +6,11 @@ export const DEFAULT_WAKE_WINDOW_MINUTES = 10;
 export const DEFAULT_LOCAL_COMMANDS = [
   { trigger: "查看队列,队列状态,队列", action: "queue", replies: [], description: "查看当前会话的任务队列", enabled: true },
   { trigger: "任务进度,进度", action: "progress", replies: [], description: "查看当前会话的任务进度与最近完成", enabled: true },
-  { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队的任务（可加序号：取消排队 2）", enabled: true },
+  { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队或正在处理的任务（可加序号：取消排队 2）", enabled: true },
+  { trigger: "重试,重试上次", action: "retry", replies: [], description: "重试最近失败/超时的任务", enabled: true },
   { trigger: "帮助,指令", action: "help", replies: [], description: "查看可用固定指令", enabled: true },
 ];
-const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "help", "text"]);
+const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "retry", "help", "text"]);
 
 export function defaultRuntimeCommands() {
   return DEFAULT_LOCAL_COMMANDS.map((c) => ({ ...c, replies: [...c.replies] }));
