@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
@@ -377,7 +378,8 @@ async function getAccessToken({ force = false } = {}) {
 }
 
 // ---------- QQ API ----------
-async function qqApi(method, apiPath, body) {
+async function qqApi(method, apiPath, body, opts = {}) {
+  const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 20000);
   let token = await getAccessToken();
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await fetch(`${cfg.apiBase}${apiPath}`, {
@@ -388,7 +390,7 @@ async function qqApi(method, apiPath, body) {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
     if (res.status === 401 && attempt === 0) {
@@ -823,6 +825,189 @@ function qqMessageApiPath(chatType, target) {
   return chatType === "c2c"
     ? `/v2/users/${encodeURIComponent(target)}/messages`
     : `/v2/groups/${encodeURIComponent(target)}/messages`;
+}
+function qqMediaFilesApiPath(chatType, target) {
+  return chatType === "c2c"
+    ? `/v2/users/${encodeURIComponent(target)}/files`
+    : `/v2/groups/${encodeURIComponent(target)}/files`;
+}
+function qqMediaUploadPreparePath(chatType, target) {
+  return chatType === "c2c"
+    ? `/v2/users/${encodeURIComponent(target)}/upload_prepare`
+    : `/v2/groups/${encodeURIComponent(target)}/upload_prepare`;
+}
+function qqMediaUploadPartFinishPath(chatType, target) {
+  return chatType === "c2c"
+    ? `/v2/users/${encodeURIComponent(target)}/upload_part_finish`
+    : `/v2/groups/${encodeURIComponent(target)}/upload_part_finish`;
+}
+
+// ---------- 富媒体文件上传 / 发送（QQ Bot v2） ----------
+const MEDIA_FILE_TYPE = 4; // 1=图片 2=视频 3=语音 4=文件（通用文件卡片）
+const MEDIA_HTTP_LIMIT = 200 * 1024 * 1024; // 200MB 硬限制
+const MEDIA_DIRECT_LIMIT = 5 * 1024 * 1024; // 二进制直传上限 5MB
+const MEDIA_MD5_10M_BYTES = 10002432;
+
+function md5Hex(buf) {
+  return crypto.createHash("md5").update(buf).digest("hex");
+}
+function hashFileHex(filePath, algorithm) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash(algorithm);
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
+}
+async function md5HeadFile(filePath, size) {
+  const len = Math.min(size, MEDIA_MD5_10M_BYTES);
+  const buf = Buffer.alloc(len);
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    await fh.read(buf, 0, len, 0);
+  } finally {
+    await fh.close().catch(() => {});
+  }
+  return md5Hex(buf);
+}
+async function putChunkWithRetry(url, chunk) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: chunk,
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status}${text ? `：${text.slice(0, 120)}` : ""}`);
+      }
+      return;
+    } catch (e) {
+      lastError = e;
+      if (attempt < 3) await sleep(attempt * 800);
+    }
+  }
+  throw lastError || new Error("分片上传失败");
+}
+
+async function uploadQQMediaFile(chatType, target, file) {
+  const abs = path.resolve(String(file?.path || ""));
+  let stat;
+  try {
+    stat = await fs.promises.stat(abs);
+  } catch {
+    throw new Error(`文件不存在或无法读取：${abs}`);
+  }
+  if (!stat.isFile()) throw new Error(`不是文件：${abs}`);
+  if (!stat.size) throw new Error(`文件为空：${abs}`);
+  if (stat.size > MEDIA_HTTP_LIMIT) throw new Error(`文件超过 QQ 200MB 上限：${path.basename(abs)}`);
+  const fileName = String(file?.name || path.basename(abs)).trim() || path.basename(abs);
+
+  // ≤5MB：二进制直传（file_data 传 base64）
+  if (stat.size <= MEDIA_DIRECT_LIMIT) {
+    const buf = await fs.promises.readFile(abs);
+    const data = await qqApi(
+      "POST",
+      qqMediaFilesApiPath(chatType, target),
+      {
+        file_type: MEDIA_FILE_TYPE,
+        file_name: fileName,
+        file_data: buf.toString("base64"),
+        srv_send_msg: false,
+      },
+      { timeoutMs: 120000 },
+    );
+    const fileInfo = String(data?.file_info || "");
+    if (!fileInfo) throw new Error(`上传文件失败：响应缺少 file_info（${fileName}）`);
+    log("info", `已上传文件到 QQ（直传 ${stat.size} 字节）：${fileName}`);
+    return { fileInfo, fileName, size: stat.size };
+  }
+
+  // >5MB：分片上传（upload_prepare -> 分片 PUT -> upload_part_finish -> 合并）
+  const [fullMd5, fullSha1, headMd5] = await Promise.all([
+    hashFileHex(abs, "md5"),
+    hashFileHex(abs, "sha1"),
+    md5HeadFile(abs, stat.size),
+  ]);
+  const prep = await qqApi(
+    "POST",
+    qqMediaUploadPreparePath(chatType, target),
+    {
+      file_type: MEDIA_FILE_TYPE,
+      file_size: String(stat.size),
+      file_name: fileName,
+      md5: fullMd5,
+      sha1: fullSha1,
+      md5_10m: headMd5,
+    },
+    { timeoutMs: 60000 },
+  );
+  const uploadId = String(prep?.upload_id || "");
+  const parts = Array.isArray(prep?.parts) ? prep.parts.filter(Boolean) : [];
+  if (!uploadId || !parts.length) throw new Error(`预上传失败：响应缺少 upload_id/parts（${fileName}）`);
+  parts.sort((a, b) => Number(a.index) - Number(b.index));
+  const defaultBlock = Number(prep.block_size) || 0;
+  let offset = 0;
+  const fh = await fs.promises.open(abs, "r");
+  try {
+    for (const part of parts) {
+      const partIndex = Number(part.index);
+      const partSize = Number(part.block_size) || defaultBlock || stat.size - offset;
+      const len = Math.max(0, Math.min(partSize, stat.size - offset));
+      if (!len) continue;
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(buf, 0, len, offset);
+      const chunk = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+      await putChunkWithRetry(String(part.presigned_url || ""), chunk);
+      await qqApi(
+        "POST",
+        qqMediaUploadPartFinishPath(chatType, target),
+        {
+          upload_id: uploadId,
+          part_index: partIndex,
+          block_size: String(chunk.length),
+          md5: md5Hex(chunk),
+        },
+        { timeoutMs: 60000 },
+      );
+      offset += chunk.length;
+    }
+  } finally {
+    await fh.close().catch(() => {});
+  }
+  const merged = await qqApi(
+    "POST",
+    qqMediaFilesApiPath(chatType, target),
+    {
+      file_type: MEDIA_FILE_TYPE,
+      file_name: fileName,
+      upload_id: uploadId,
+      srv_send_msg: false,
+    },
+    { timeoutMs: 120000 },
+  );
+  const fileInfo = String(merged?.file_info || "");
+  if (!fileInfo) throw new Error(`合并分片失败：响应缺少 file_info（${fileName}）`);
+  log("info", `已上传文件到 QQ（分片 ${stat.size} 字节）：${fileName}`);
+  return { fileInfo, fileName, size: stat.size };
+}
+
+async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
+  return qqApi(
+    "POST",
+    qqMessageApiPath(chatType, target),
+    {
+      msg_type: 7,
+      media: { file_info: fileInfo },
+      msg_id: msgId,
+      msg_seq: seq,
+    },
+    { timeoutMs: 120000 },
+  );
 }
 async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   const mentionOpenid =
@@ -1697,8 +1882,18 @@ function splitReply(text, maxLen) {
 async function handleReply(body) {
   const msgId = typeof body?.msg_id === "string" ? body.msg_id.trim() : "";
   const text = typeof body?.text === "string" ? body.text : "";
+  const files = (Array.isArray(body?.files) ? body.files : [])
+    .map((item) => {
+      if (typeof item === "string") return { path: item.trim(), name: "" };
+      if (item && typeof item.path === "string") {
+        return { path: item.path.trim(), name: typeof item.name === "string" ? item.name.trim() : "" };
+      }
+      return null;
+    })
+    .filter((file) => file && file.path);
   if (!msgId) throw httpError(400, "缺少 msg_id");
-  if (!text.trim()) throw httpError(400, "text 为空");
+  if (!text.trim() && !files.length) throw httpError(400, "text 和 files 不能同时为空");
+  if (files.length > 10) throw httpError(400, "单次最多发送 10 个文件");
 
   const now = Date.now();
   pruneState(now);
@@ -1757,11 +1952,17 @@ async function handleReply(body) {
   const configuredMax = Math.max(1, Number(cfg.maxRepliesPerMessage) || 5);
   const maxReplies = chatType === "c2c" ? Math.min(4, configuredMax) : configuredMax;
   const maxSlots = Math.max(1, maxReplies - (seq - 1));
-  let parts = splitReply(text, maxLen);
-  if (!parts.length) throw httpError(400, "text 为空");
-  if (parts.length > maxSlots) {
-    const kept = parts.slice(0, maxSlots - 1);
-    const tail = parts.slice(maxSlots - 1).join("\n");
+  let parts = text.trim() ? splitReply(text, maxLen) : [];
+  if (files.length > maxSlots) {
+    throw httpError(400, `文件数量（${files.length}）超过同一 msg_id 剩余回复次数（${maxSlots}）`);
+  }
+  const textSlots = maxSlots - files.length;
+  if (parts.length && textSlots <= 0) {
+    throw httpError(400, `文本与文件合计超过同一 msg_id 最多 ${maxReplies} 条回复上限`);
+  }
+  if (parts.length > textSlots) {
+    const kept = parts.slice(0, textSlots - 1);
+    const tail = parts.slice(textSlots - 1).join("\n");
     const notice = "…（内容过长已截断）";
     kept.push(truncate(tail, Math.max(10, maxLen - notice.length)) + notice);
     parts = kept;
@@ -1802,10 +2003,48 @@ async function handleReply(body) {
     }
   }
 
+  const sentFileNames = [];
+  for (const file of files) {
+    if (seq > maxReplies) {
+      throw httpError(429, `同一 msg_id 最多回复 ${maxReplies} 条，已达上限`);
+    }
+    let uploaded;
+    try {
+      uploaded = await uploadQQMediaFile(chatType, target, file);
+    } catch (e) {
+      log("error", `上传 QQ 文件失败（msg_id=${msgId}）：${file.path}：${e.message}`);
+      const err = httpError(502, `上传文件到 QQ 失败（${path.basename(file.path)}）：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+    try {
+      const data = await sendQQMediaPassive(chatType, target, msgId, seq, uploaded.fileInfo);
+      sentIds.push(data?.id || "");
+      sentFileNames.push(uploaded.fileName);
+      log("info", `已发送 QQ 文件：msg_id=${msgId} msg_seq=${seq} 文件=${uploaded.fileName} 大小=${uploaded.size}`);
+      seq += 1;
+      pending.next_seq = seq;
+      saveState();
+    } catch (e) {
+      log("error", `发送 QQ 文件消息失败（msg_id=${msgId} msg_seq=${seq}）：${e.message}`);
+      pending.next_seq = seq + 1;
+      saveState();
+      const err = httpError(502, `发送文件到 QQ 失败：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+  }
+
   // 记录助理回复到会话上下文；只有回复的是真实唤醒消息（mention/keyword）才刷新续聊窗口，
   // 回复 followup 消息不再续期，避免闲聊→回复→再闲聊无限续聊。
+  const contextEntry = [
+    text.trim(),
+    sentFileNames.length ? `[发送文件: ${sentFileNames.join("、")}]` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
   const ctxList = state.contexts[chatKey] || [];
-  ctxList.push({ role: "assistant", text: truncate(text.trim(), 1000), ts: Date.now() });
+  ctxList.push({ role: "assistant", text: truncate(contextEntry || "(已回复)", 1000), ts: Date.now() });
   state.contexts[chatKey] = ctxList.slice(-40);
   if (chatType === "group" && isRealGroupWakeReason(pending.wake_reason)) {
     state.groupWindows[target] = Date.now();
@@ -1816,7 +2055,13 @@ async function handleReply(body) {
   if (queuedTask) queuedTask.replied = true;
   saveState();
 
-  return { ok: true, sent: sentIds.length, msg_seq_start: seqStart, message_ids: sentIds };
+  return {
+    ok: true,
+    sent: sentIds.length,
+    msg_seq_start: seqStart,
+    message_ids: sentIds,
+    files: sentFileNames,
+  };
 }
 
 // 主动消息：不带 msg_id 直接发送（QQ 官方群/单聊主动消息，受平台频控与用户「允许主动发送」设置限制）
