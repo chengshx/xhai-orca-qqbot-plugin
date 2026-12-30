@@ -4,6 +4,7 @@
 // 流程：WebSocket 收 QQ 事件 -> 规范化 -> POST Orca webhook 唤醒机器人
 //       本机 127.0.0.1 回复接口 -> 调 QQ 发消息 API 回私聊/群
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -11,9 +12,13 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   analyzeMessage,
+  chunkMarkdownText,
   classifyMessage,
+  classifyOutboundFileType,
+  correctImageFileName,
   detectLocalCommand,
   detectQuoteTarget,
+  extractQuotedAttachments,
   extractQuotedContent,
   isDuplicateTaskRequest,
   isMemoryRuleRequest,
@@ -35,6 +40,15 @@ import {
 } from "./runtime-config.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_VERSION = (() => {
+  try {
+    return String(
+      JSON.parse(fs.readFileSync(path.join(SCRIPT_DIR, "..", "orca-plugin.json"), "utf8")).version || "",
+    ).trim();
+  } catch {
+    return "";
+  }
+})();
 
 // ---------- 参数与配置 ----------
 function parseCliArgs(argv) {
@@ -80,7 +94,7 @@ const cfg = {
   replyToken: "",
   replyWindowMinutes: 59,
   maxContextMessages: 10,
-  maxReplyChars: 1500,
+  maxReplyChars: 4000,
   maxRepliesPerMessage: 5,
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
@@ -94,6 +108,8 @@ const cfg = {
   groupMemoryPolicy: "admin",
   groupRateLimitPerMinute: 10,
   groupQuietHours: "",
+  sendFileRestrictPaths: false,
+  sendFileExtraRoots: "",
   logFile: "logs/bridge.log",
   stateFile: "state.json",
   debug: false,
@@ -600,6 +616,7 @@ const PHRASE_DEFAULTS = {
   cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消哦～"],
   cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
   retry_none: ["没有找到你可重试的失败任务哦～"],
+  reset_success: ["已开启新对话，上下文已清空 ✓"],
   memory_denied: ["抱歉，群聊里不能修改我的记忆、规则或人设，这类设置需要{owner}私聊或群主/管理员确认哦～"],
   memory_denied_c2c: ["抱歉，只有{owner}才能修改我的记忆、规则或人设哦～"],
   task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
@@ -634,22 +651,29 @@ function isChatAllowed(chatKey) {
   if (!list) return true;
   return list.includes(chatKey);
 }
-function ensureBuiltinRetryCommand(commands) {
-  const list = Array.isArray(commands) ? commands : [];
-  const hasRetry = list.some((c) => {
-    if (!c) return false;
-    if (c.action === "retry") return true;
-    return String(c.trigger || "")
+const REQUIRED_BUILTIN_ACTIONS = ["queue", "progress", "cancel", "retry", "reset", "ping", "version", "status", "me", "help"];
+function ensureBuiltinCommands(commands) {
+  const list = Array.isArray(commands) ? [...commands] : [];
+  const splitTriggers = (text) =>
+    String(text || "")
       .split(/[\n\r,，、]+/)
-      .map((s) => s.trim())
-      .some((t) => t === "重试" || t === "重试上次");
-  });
-  if (hasRetry) return list;
-  const retry = DEFAULT_LOCAL_COMMANDS.find((c) => c.action === "retry");
-  return retry ? [...list, { ...retry, replies: [...(retry.replies || [])] }] : list;
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+  for (const action of REQUIRED_BUILTIN_ACTIONS) {
+    const def = DEFAULT_LOCAL_COMMANDS.find((c) => c.action === action);
+    if (!def) continue;
+    const defTriggers = new Set(splitTriggers(def.trigger));
+    const exists = list.some(
+      (c) =>
+        c &&
+        (c.action === action || splitTriggers(c.trigger).some((t) => defTriggers.has(t))),
+    );
+    if (!exists) list.push({ ...def, replies: [...(def.replies || [])] });
+  }
+  return list;
 }
 function applyRuntimeCfg(next) {
-  const normalized = { ...next, commands: ensureBuiltinRetryCommand(next.commands) };
+  const normalized = { ...next, commands: ensureBuiltinCommands(next.commands) };
   const sig = JSON.stringify(normalized);
   if (sig === runtimeCfgSignature) return;
   runtimeCfg = normalized;
@@ -849,7 +873,9 @@ async function downloadInboundAttachment(att, { msgId, index }) {
     }
     await fs.promises.mkdir(INBOUND_ATTACHMENTS_DIR, { recursive: true });
     const hash = crypto.createHash("sha1").update(`${msgId}:${index}:${url}`).digest("hex").slice(0, 10);
-    const safeName = safeAttachmentName(displayName, defaultName);
+    const finalName =
+      contentType.toLowerCase().startsWith("image/") ? correctImageFileName(displayName, buf) : displayName;
+    const safeName = safeAttachmentName(finalName, defaultName);
     const outPath = path.join(INBOUND_ATTACHMENTS_DIR, `${hash}-${safeName}`);
     await fs.promises.writeFile(outPath, buf);
     cleanupOldAttachments();
@@ -864,9 +890,10 @@ async function downloadInboundAttachment(att, { msgId, index }) {
     return { kind: "failed", name: displayName, error: e.message };
   }
 }
-async function buildInboundAttachmentNotes(attachments, { msgId }) {
+async function buildInboundAttachmentNotes(attachments, { msgId, label = "" }) {
   if (!Array.isArray(attachments) || !attachments.length) return [];
   const limited = attachments.slice(0, 10);
+  const tag = label || "附件";
   const results = await Promise.all(
     limited.map((att, index) => downloadInboundAttachment(att || {}, { msgId, index })),
   );
@@ -874,17 +901,17 @@ async function buildInboundAttachmentNotes(attachments, { msgId }) {
   for (const item of results) {
     if (!item) continue;
     if (item.kind === "voice-asr") {
-      notes.push(`[语音转写: ${truncate(item.asr, 1000)}]`);
+      notes.push(`[${label ? `${label}语音` : "语音"}转写: ${truncate(item.asr, 1000)}]`);
     } else if (item.kind === "voice-file") {
       const typePart = item.contentType ? `，类型 ${item.contentType}` : "";
       notes.push(
-        `[语音消息（无转写文本）: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`,
+        `[${label ? `${label}语音` : "语音"}消息（无转写文本）: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`,
       );
     } else if (item.kind === "file") {
       const typePart = item.contentType ? `，类型 ${item.contentType}` : "";
-      notes.push(`[附件内容: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`);
+      notes.push(`[${tag}内容: ${item.name} 已保存到本地文件: ${item.path}，大小 ${item.size} 字节${typePart}]`);
     } else if (item.kind === "failed") {
-      notes.push(`[附件: ${item.name} 下载失败：${item.error}]`);
+      notes.push(`[${tag}: ${item.name} 下载失败：${item.error}]`);
     }
   }
   return notes;
@@ -908,10 +935,6 @@ function buildContextText(chatKey, opts = {}) {
     })
     .join("\n");
   return text.length > 3500 ? text.slice(-3500) : text;
-}
-// 基于当前已加载的运行时配置做唤醒词匹配：返回实际命中的关键词或 null
-function findWakeKeyword(text) {
-  return matchWakeKeyword(text, runtimeCfg.wakeKeywords || []);
 }
 const FOLLOWUP_ACK_RE = /^(哈+|嘿+|嘻+|呵+|嗯+|哦+|噢+|好的?|收到|明白|了解|行|可以|谢谢|感谢|辛苦了|ok+|okay|👍|🙏|\[?(?:表情|图片|动画表情)\]?)$/i;
 function shouldSkipFollowup(text) {
@@ -979,6 +1002,7 @@ async function forwardToOrca(payload) {
 }
 
 async function handleMessage(chatType, d, opts = {}) {
+  const receivedAt = Date.now();
   const msgId = d?.id ? String(d.id) : "";
   let userOpenid = "";
   let groupOpenid = "";
@@ -1014,6 +1038,7 @@ async function handleMessage(chatType, d, opts = {}) {
   let matchText = opts.matchText !== undefined ? String(opts.matchText) : analysis.matchText;
   const rawUserText = analysis.matchText;
   const attachments = Array.isArray(d?.attachments) ? d.attachments : [];
+  const quotedAttachments = extractQuotedAttachments(d);
   if (attachments.length) {
     const names = attachments.map((a) => a?.filename || a?.content_type || "未命名附件").join("、");
     const suffix = `[附件: ${names}]`;
@@ -1102,7 +1127,7 @@ async function handleMessage(chatType, d, opts = {}) {
       pruneState(now);
       saveState();
       pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
-      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole, memberRole });
+      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole, memberRole, receivedAt });
       return;
     }
   }
@@ -1182,8 +1207,16 @@ async function handleMessage(chatType, d, opts = {}) {
   }
 
   // 重复任务不再下载附件，直接交给 enqueueTask 回复「已在排队/处理中」
-  if (attachments.length && !duplicateTask) {
-    const notes = await buildInboundAttachmentNotes(attachments, { msgId });
+  if (!duplicateTask && (attachments.length || quotedAttachments.length)) {
+    const notes = [];
+    if (attachments.length) {
+      notes.push(...(await buildInboundAttachmentNotes(attachments, { msgId })));
+    }
+    if (quotedAttachments.length) {
+      notes.push(
+        ...(await buildInboundAttachmentNotes(quotedAttachments, { msgId: `${msgId}:quote`, label: "引用附件" })),
+      );
+    }
     if (notes.length) content = `${content}${content ? "\n" : ""}${notes.join("\n")}`.trim();
   }
   pushDecision({
@@ -1341,7 +1374,6 @@ function qqMediaUploadPartFinishPath(chatType, target) {
 }
 
 // ---------- 富媒体文件上传 / 发送（QQ Bot v2） ----------
-const MEDIA_FILE_TYPE = 4; // 1=图片 2=视频 3=语音 4=文件（通用文件卡片）
 const MEDIA_HTTP_LIMIT = 200 * 1024 * 1024; // 200MB 硬限制
 const MEDIA_DIRECT_LIMIT = 5 * 1024 * 1024; // 二进制直传上限 5MB
 const MEDIA_MD5_10M_BYTES = 10002432;
@@ -1392,6 +1424,55 @@ async function putChunkWithRetry(url, chunk) {
   throw lastError || new Error("分片上传失败");
 }
 
+function expandHomePath(input) {
+  const s = String(input || "").trim();
+  if (!s) return "";
+  if (s === "~") return os.homedir();
+  if (s.startsWith("~/") || s.startsWith("~\\")) return path.join(os.homedir(), s.slice(2));
+  return s;
+}
+function resolveSendAllowedRoots() {
+  const roots = [INBOUND_ATTACHMENTS_DIR];
+  for (const line of String(cfg.sendFileExtraRoots || "").split(/[\r\n]+/)) {
+    const expanded = expandHomePath(line);
+    if (expanded) roots.push(path.resolve(expanded));
+  }
+  return [...new Set(roots)];
+}
+function realishPath(inputPath) {
+  try {
+    return fs.realpathSync(inputPath);
+  } catch {
+    const abs = path.resolve(inputPath);
+    const root = path.parse(abs).root;
+    const parts = abs.slice(root.length).split(path.sep).filter(Boolean);
+    for (let i = parts.length; i > 0; i--) {
+      const prefix = path.join(root, ...parts.slice(0, i));
+      try {
+        return path.join(fs.realpathSync(prefix), ...parts.slice(i));
+      } catch {
+        continue;
+      }
+    }
+    return abs;
+  }
+}
+function isSendPathAllowed(absPath) {
+  if (!cfg.sendFileRestrictPaths) return true;
+  const target = realishPath(absPath);
+  for (const root of resolveSendAllowedRoots()) {
+    let realRoot;
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch {
+      continue;
+    }
+    const rel = path.relative(realRoot, target);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return true;
+  }
+  return false;
+}
+
 async function uploadQQMediaFile(chatType, target, file) {
   const abs = path.resolve(String(file?.path || ""));
   let stat;
@@ -1402,8 +1483,12 @@ async function uploadQQMediaFile(chatType, target, file) {
   }
   if (!stat.isFile()) throw new Error(`不是文件：${abs}`);
   if (!stat.size) throw new Error(`文件为空：${abs}`);
+  if (!isSendPathAllowed(abs)) {
+    throw new Error(`文件路径不在允许发送的目录范围内（可在高级设置添加额外允许目录）：${abs}`);
+  }
   if (stat.size > MEDIA_HTTP_LIMIT) throw new Error(`文件超过 QQ 200MB 上限：${path.basename(abs)}`);
   const fileName = String(file?.name || path.basename(abs)).trim() || path.basename(abs);
+  const fileType = classifyOutboundFileType(fileName, stat.size);
 
   // ≤5MB：二进制直传（file_data 传 base64）
   if (stat.size <= MEDIA_DIRECT_LIMIT) {
@@ -1412,7 +1497,7 @@ async function uploadQQMediaFile(chatType, target, file) {
       "POST",
       qqMediaFilesApiPath(chatType, target),
       {
-        file_type: MEDIA_FILE_TYPE,
+        file_type: fileType,
         file_name: fileName,
         file_data: buf.toString("base64"),
         srv_send_msg: false,
@@ -1435,7 +1520,7 @@ async function uploadQQMediaFile(chatType, target, file) {
     "POST",
     qqMediaUploadPreparePath(chatType, target),
     {
-      file_type: MEDIA_FILE_TYPE,
+      file_type: fileType,
       file_size: String(stat.size),
       file_name: fileName,
       md5: fullMd5,
@@ -1481,7 +1566,7 @@ async function uploadQQMediaFile(chatType, target, file) {
     "POST",
     qqMediaFilesApiPath(chatType, target),
     {
-      file_type: MEDIA_FILE_TYPE,
+      file_type: fileType,
       file_name: fileName,
       upload_id: uploadId,
       srv_send_msg: false,
@@ -1528,57 +1613,62 @@ async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
 async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   const mentionOpenid =
     chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
-  if (chatType === "group" && mentionOpenid) {
-    try {
-      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
-        msg_type: 2,
-        markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
-        msg_id: msgId,
-        msg_seq: seq,
-      });
-      recordBotRef(chatType, target, data);
-      return data;
-    } catch (e) {
-      log("warn", `Markdown @ 消息发送失败，改用纯文本：${e.message}`);
-      const prefix = opts.userName ? `@${opts.userName} ` : "";
-      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
-        msg_type: 0,
-        content: prefix + content,
-        msg_id: msgId,
-        msg_seq: seq,
-      });
-      recordBotRef(chatType, target, data);
-      return data;
-    }
+  const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  try {
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+      msg_type: 2,
+      markdown: { content: markdownContent },
+      msg_id: msgId,
+      msg_seq: seq,
+    });
+    recordBotRef(chatType, target, data);
+    return data;
+  } catch (e) {
+    log("warn", `Markdown 消息发送失败，改用纯文本：${e.message}`);
+    const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+      msg_type: 0,
+      content: prefix + content,
+      msg_id: msgId,
+      msg_seq: seq,
+    });
+    recordBotRef(chatType, target, data);
+    return data;
   }
-  const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content, msg_id: msgId, msg_seq: seq });
-  recordBotRef(chatType, target, data);
-  return data;
 }
 async function sendQQActive(chatType, target, content, opts = {}) {
   const mentionOpenid = chatType === "group" && opts.mentionOpenid ? opts.mentionOpenid : "";
-  if (chatType === "group" && mentionOpenid) {
-    try {
-      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
-        msg_type: 2,
-        markdown: { content: `<qqbot-at-user id="${mentionOpenid}" /> ${content}` },
-      });
-      recordBotRef(chatType, target, data);
-      return data;
-    } catch (e) {
-      log("warn", `Markdown @ 主动消息发送失败，改用纯文本：${e.message}`);
-      const prefix = opts.userName ? `@${opts.userName} ` : "";
-      const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
-      recordBotRef(chatType, target, data);
-      return data;
-    }
+  const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  try {
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+      msg_type: 2,
+      markdown: { content: markdownContent },
+    });
+    recordBotRef(chatType, target, data);
+    return data;
+  } catch (e) {
+    log("warn", `Markdown 主动消息发送失败，改用纯文本：${e.message}`);
+    const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
+    recordBotRef(chatType, target, data);
+    return data;
   }
-  const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content });
+}
+async function sendQQMediaActive(chatType, target, fileInfo) {
+  const data = await qqApi(
+    "POST",
+    qqMessageApiPath(chatType, target),
+    {
+      msg_type: 7,
+      media: { file_info: fileInfo },
+    },
+    { timeoutMs: 120000 },
+  );
   recordBotRef(chatType, target, data);
   return data;
 }
 async function sendCommandReply(chatType, target, msgId, content, opts = {}) {
-  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 4000);
   const maxParts = Math.min(chatType === "c2c" ? 4 : 5, Math.max(1, Number(cfg.maxRepliesPerMessage) || 5));
   const parts = splitReply(content, maxLen).slice(0, maxParts);
   if (!parts.length) return;
@@ -1936,6 +2026,66 @@ async function handleLocalCommand(match, info) {
   }
   if (match.action === "help") {
     await sendCommandReply(chatType, target, msgId, formatHelpText(), mentionOpts);
+    return;
+  }
+  if (match.action === "reset") {
+    state.contexts[chatKey] = [];
+    pruneState();
+    saveState();
+    log("info", `重置对话：清空当前会话上下文 chat_key=${chatKey}`);
+    await sendCommandReply(
+      chatType,
+      target,
+      msgId,
+      pickPhrase("reset_success", { user: userName || "朋友" }),
+      mentionOpts,
+    );
+    return;
+  }
+  if (match.action === "ping") {
+    const latency = Math.max(0, Date.now() - (Number(info.receivedAt) || Date.now()));
+    await sendCommandReply(
+      chatType,
+      target,
+      msgId,
+      `🏓 pong（本地处理 ${latency}ms，QQ 网关${wsConnected ? "已连接" : "未连接"}）`,
+      mentionOpts,
+    );
+    return;
+  }
+  if (match.action === "version") {
+    await sendCommandReply(chatType, target, msgId, `Xhai QQBot v${PLUGIN_VERSION || "unknown"}`, mentionOpts);
+    return;
+  }
+  if (match.action === "status") {
+    const active = state.activeTasks[chatKey];
+    const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey].length : 0;
+    const contextCount = Array.isArray(state.contexts[chatKey]) ? state.contexts[chatKey].length : 0;
+    const groupId = chatType === "group" ? target : "";
+    const keywords = effectiveWakeKeywords(chatType, groupId);
+    const winMinutes = effectiveWakeWindowMinutes(chatType, groupId);
+    await sendCommandReply(
+      chatType,
+      target,
+      msgId,
+      [
+        "📊 会话状态",
+        `会话：${chatType === "c2c" ? "私聊" : "群聊"}（${shortId(target)}）`,
+        `进行中任务：${active?.task ? 1 : 0} 条 / 排队：${waiting} 条`,
+        `上下文消息：${contextCount} 条`,
+        `唤醒词：${keywords.length ? keywords.join("、") : "无"}`,
+        `续聊窗口：${winMinutes} 分钟`,
+        `QQ 网关：${wsConnected ? "已连接" : "未连接"}`,
+      ].join("\n"),
+      mentionOpts,
+    );
+    return;
+  }
+  if (match.action === "me") {
+    const lines = [`你的 openid：${userOpenid || "—"}`];
+    if (chatType === "group") lines.push(`群 group_openid：${target}`);
+    if (userName) lines.push(`昵称：${userName}`);
+    await sendCommandReply(chatType, target, msgId, lines.join("\n"), mentionOpts);
     return;
   }
   if (match.action === "text") {
@@ -2617,6 +2767,7 @@ async function handleGroupFullMessage(d) {
         userName,
         userRole,
         memberRole,
+        receivedAt: now,
       });
       return;
     }
@@ -2689,19 +2840,7 @@ async function handleEvent(t, d) {
 
 // ---------- 出站：本地回复接口 -> QQ 发消息 API ----------
 function splitReply(text, maxLen) {
-  const clean = String(text ?? "").replace(/\r\n/g, "\n").trim();
-  if (!clean) return [];
-  const parts = [];
-  let rest = clean;
-  while (rest.length > maxLen) {
-    let cut = rest.lastIndexOf("\n", maxLen);
-    if (cut < Math.floor(maxLen * 0.5)) cut = maxLen;
-    const piece = rest.slice(0, cut).trim();
-    if (piece) parts.push(piece);
-    rest = rest.slice(cut).trim();
-  }
-  if (rest) parts.push(rest);
-  return parts;
+  return chunkMarkdownText(text, maxLen);
 }
 
 async function handleReply(body) {
@@ -2730,23 +2869,30 @@ async function handleReply(body) {
   let target;
   let chatKey;
   let seq;
+  let activeOnly = false;
 
   if (pending) {
     if (now > pending.expires_at) {
+      // 被动回复窗口已过期：降级为主动消息发送（与 dsh-qqbot ReplyLimiter 行为一致）
       delete state.pending[msgId];
       saveState();
-      throw httpError(410, "已超过 QQ 被动回复窗口（60 分钟），无法再回复这条消息");
+      chatType = pending.chat_type;
+      target = pending.target;
+      chatKey = pending.chat_key;
+      seq = 1;
+      activeOnly = true;
+    } else {
+      if (body.chat_type && body.chat_type !== pending.chat_type) {
+        throw httpError(400, `chat_type 与收到的消息不一致（应为 ${pending.chat_type}）`);
+      }
+      if (body.target && String(body.target) !== pending.target) {
+        throw httpError(400, `target 与收到的消息不一致（应为 ${pending.target}）`);
+      }
+      chatType = pending.chat_type;
+      target = pending.target;
+      chatKey = pending.chat_key;
+      seq = Number(pending.next_seq) || 1;
     }
-    if (body.chat_type && body.chat_type !== pending.chat_type) {
-      throw httpError(400, `chat_type 与收到的消息不一致（应为 ${pending.chat_type}）`);
-    }
-    if (body.target && String(body.target) !== pending.target) {
-      throw httpError(400, `target 与收到的消息不一致（应为 ${pending.target}）`);
-    }
-    chatType = pending.chat_type;
-    target = pending.target;
-    chatKey = pending.chat_key;
-    seq = Number(pending.next_seq) || 1;
   } else {
     // 桥接重启等导致内存映射丢失时，用事件字段兜底
     if (body.chat_type !== "c2c" && body.chat_type !== "group") {
@@ -2773,7 +2919,7 @@ async function handleReply(body) {
     state.pending[msgId] = pending;
   }
 
-  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 4000);
   const configuredMax = Math.max(1, Number(cfg.maxRepliesPerMessage) || 5);
   const maxReplies = chatType === "c2c" ? Math.min(4, configuredMax) : configuredMax;
   const maxSlots = Math.max(1, maxReplies - (seq - 1));
@@ -2802,26 +2948,39 @@ async function handleReply(body) {
     if (seq > maxReplies) {
       throw httpError(429, `同一 msg_id 最多回复 ${maxReplies} 条，已达上限`);
     }
+    const partOpts = partIndex === 0 ? { mentionOpenid, userName: mentionName } : {};
     try {
-      const data = await sendQQPassive(
-        chatType,
-        target,
-        msgId,
-        seq,
-        part,
-        partIndex === 0 ? { mentionOpenid, userName: mentionName } : {},
-      );
+      let data;
+      let deliveredActive = activeOnly;
+      if (!activeOnly) {
+        try {
+          data = await sendQQPassive(chatType, target, msgId, seq, part, partOpts);
+        } catch (passiveErr) {
+          log("warn", `被动回复失败（msg_id=${msgId} msg_seq=${seq}），降级主动消息：${passiveErr.message}`);
+          data = await sendQQActive(chatType, target, part, partOpts);
+          deliveredActive = true;
+        }
+      } else {
+        data = await sendQQActive(chatType, target, part, partOpts);
+      }
       sentIds.push(data?.id || "");
-      log("info", `已回复 QQ ${chatType}：msg_id=${msgId} msg_seq=${seq} 长度=${part.length}`);
+      log(
+        "info",
+        `已回复 QQ ${chatType}${deliveredActive ? "（主动消息）" : ""}：msg_id=${msgId} msg_seq=${seq} 长度=${part.length}`,
+      );
       seq += 1;
       partIndex += 1;
-      pending.next_seq = seq;
-      saveState();
+      if (!activeOnly) {
+        pending.next_seq = seq;
+        saveState();
+      }
     } catch (e) {
       log("error", `回复 QQ 失败（msg_id=${msgId} msg_seq=${seq}）：${e.message}`);
       // 避免下次重试撞上相同的 msg_id + msg_seq
-      pending.next_seq = seq + 1;
-      saveState();
+      if (!activeOnly) {
+        pending.next_seq = seq + 1;
+        saveState();
+      }
       const err = httpError(502, `发送到 QQ 失败：${e.message}`);
       err.sent = sentIds.length;
       throw err;
@@ -2843,17 +3002,36 @@ async function handleReply(body) {
       throw err;
     }
     try {
-      const data = await sendQQMediaPassive(chatType, target, msgId, seq, uploaded.fileInfo);
+      let data;
+      let deliveredActive = activeOnly;
+      if (!activeOnly) {
+        try {
+          data = await sendQQMediaPassive(chatType, target, msgId, seq, uploaded.fileInfo);
+        } catch (passiveErr) {
+          log("warn", `被动发送文件失败（msg_id=${msgId} msg_seq=${seq}），降级主动消息：${passiveErr.message}`);
+          data = await sendQQMediaActive(chatType, target, uploaded.fileInfo);
+          deliveredActive = true;
+        }
+      } else {
+        data = await sendQQMediaActive(chatType, target, uploaded.fileInfo);
+      }
       sentIds.push(data?.id || "");
       sentFileNames.push(uploaded.fileName);
-      log("info", `已发送 QQ 文件：msg_id=${msgId} msg_seq=${seq} 文件=${uploaded.fileName} 大小=${uploaded.size}`);
+      log(
+        "info",
+        `已发送 QQ 文件${deliveredActive ? "（主动消息）" : ""}：msg_id=${msgId} msg_seq=${seq} 文件=${uploaded.fileName} 大小=${uploaded.size}`,
+      );
       seq += 1;
-      pending.next_seq = seq;
-      saveState();
+      if (!activeOnly) {
+        pending.next_seq = seq;
+        saveState();
+      }
     } catch (e) {
       log("error", `发送 QQ 文件消息失败（msg_id=${msgId} msg_seq=${seq}）：${e.message}`);
-      pending.next_seq = seq + 1;
-      saveState();
+      if (!activeOnly) {
+        pending.next_seq = seq + 1;
+        saveState();
+      }
       const err = httpError(502, `发送文件到 QQ 失败：${e.message}`);
       err.sent = sentIds.length;
       throw err;
@@ -2894,14 +3072,23 @@ async function handleActiveSend(body) {
   const chatType = body?.chat_type;
   const target = typeof body?.target === "string" ? body.target.trim() : "";
   const text = typeof body?.text === "string" ? body.text : "";
+  const files = (Array.isArray(body?.files) ? body.files : [])
+    .map((item) => {
+      if (typeof item === "string") return { path: item.trim(), name: "" };
+      if (item && typeof item.path === "string") {
+        return { path: item.path.trim(), name: typeof item.name === "string" ? item.name.trim() : "" };
+      }
+      return null;
+    })
+    .filter((file) => file && file.path);
   if (chatType !== "c2c" && chatType !== "group") throw httpError(400, "chat_type 必须是 c2c 或 group");
   if (!target) throw httpError(400, "缺少 target（群聊为 group_openid，单聊为 user_openid）");
-  if (!text.trim()) throw httpError(400, "text 为空");
+  if (!text.trim() && !files.length) throw httpError(400, "text 和 files 不能同时为空");
+  if (files.length > 10) throw httpError(400, "单次最多发送 10 个文件");
 
-  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 1500);
+  const maxLen = Math.max(100, Number(cfg.maxReplyChars) || 4000);
   const maxParts = 5;
-  let parts = splitReply(text, maxLen);
-  if (!parts.length) throw httpError(400, "text 为空");
+  let parts = text.trim() ? splitReply(text, maxLen) : [];
   if (parts.length > maxParts) {
     const kept = parts.slice(0, maxParts - 1);
     const tail = parts.slice(maxParts - 1).join("\n");
@@ -2910,15 +3097,10 @@ async function handleActiveSend(body) {
     parts = kept;
   }
 
-  const apiPath =
-    chatType === "c2c"
-      ? `/v2/users/${encodeURIComponent(target)}/messages`
-      : `/v2/groups/${encodeURIComponent(target)}/messages`;
   const sentIds = [];
   for (const part of parts) {
     try {
-      const data = await qqApi("POST", apiPath, { msg_type: 0, content: part });
-      recordBotRef(chatType, target, data);
+      const data = await sendQQActive(chatType, target, part);
       sentIds.push(data?.id || "");
       log("info", `已主动发送 QQ ${chatType} 消息：target=${target} 长度=${part.length}`);
     } catch (e) {
@@ -2928,12 +3110,41 @@ async function handleActiveSend(body) {
       throw err;
     }
   }
+  const sentFileNames = [];
+  for (const file of files) {
+    let uploaded;
+    try {
+      uploaded = await uploadQQMediaFile(chatType, target, file);
+    } catch (e) {
+      log("error", `主动上传 QQ 文件失败：${file.path}：${e.message}`);
+      const err = httpError(502, `上传文件到 QQ 失败（${path.basename(file.path)}）：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+    try {
+      const data = await sendQQMediaActive(chatType, target, uploaded.fileInfo);
+      sentIds.push(data?.id || "");
+      sentFileNames.push(uploaded.fileName);
+      log("info", `已主动发送 QQ 文件：target=${target} 文件=${uploaded.fileName} 大小=${uploaded.size}`);
+    } catch (e) {
+      log("error", `主动发送 QQ 文件失败（target=${target}）：${e.message}`);
+      const err = httpError(502, `主动发送文件到 QQ 失败：${e.message}`);
+      err.sent = sentIds.length;
+      throw err;
+    }
+  }
 
   const chatKey = chatType === "c2c" ? `c2c:${target}` : `group:${target}`;
-  appendContext(chatKey, { role: "assistant", text: truncate(text.trim(), 1000), ts: Date.now() });
+  const contextEntry = [
+    text.trim(),
+    sentFileNames.length ? `[发送文件: ${sentFileNames.join("、")}]` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  appendContext(chatKey, { role: "assistant", text: truncate(contextEntry || "(已发送)", 1000), ts: Date.now() });
   if (chatType === "group") state.groupWindows[target] = Date.now();
   saveState();
-  return { ok: true, sent: sentIds.length, message_ids: sentIds };
+  return { ok: true, sent: sentIds.length, message_ids: sentIds, files: sentFileNames };
 }
 
 // ---------- 本地 HTTP 回复接口 ----------

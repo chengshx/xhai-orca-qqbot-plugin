@@ -186,7 +186,7 @@ export function stripWakeKeywords(text, keywords) {
 
 export function normalizeCommandText(text, wakeKeywords = []) {
   return stripWakeKeywords(text, wakeKeywords)
-    .replace(/^[\s,，。.!！?？~～、:：;；]+/, "")
+    .replace(/^[\s,，。.!！?？~～、:：;；/]+/, "")
     .replace(/[\s,，。.!！?？~～]+$/g, "")
     .trim();
 }
@@ -286,6 +286,24 @@ export function extractQuotedContent(d, { maxLength = 2000 } = {}) {
   const limit = Math.max(20, Number(maxLength) || 2000);
   if (text.length > limit) text = `${text.slice(0, limit)}…`;
   return text;
+}
+
+// 提取引用消息中的附件（msg_elements[].attachments，支持嵌套）
+export function extractQuotedAttachments(d) {
+  const scene = parseMessageScene(d);
+  if (!scene.refMsgIdx && Number(d?.message_type) !== 103) return [];
+  const out = [];
+  const walk = (list) => {
+    for (const el of Array.isArray(list) ? list : []) {
+      if (!el) continue;
+      if (Array.isArray(el.attachments)) {
+        for (const att of el.attachments) if (att) out.push(att);
+      }
+      if (Array.isArray(el.msg_elements) && el.msg_elements.length) walk(el.msg_elements);
+    }
+  };
+  walk(d?.msg_elements);
+  return out;
 }
 
 function mentionNickname(mention) {
@@ -787,6 +805,128 @@ export function normalizeAttachmentUrl(rawUrl) {
   }
   if (u.protocol !== "https:") return "";
   return isAllowedAttachmentHost(u.hostname) ? u.toString() : "";
+}
+
+// Markdown 文本切分：保护代码块和 GFM 表格，超长单行硬切分
+export function chunkMarkdownText(text, limit) {
+  const clean = String(text ?? "").replace(/\r\n/g, "\n").trim();
+  const max = Math.max(1, Number(limit) || 4000);
+  if (!clean) return [];
+  if (clean.length <= max) return [clean];
+  const lines = clean.split("\n");
+  const chunks = [];
+  let current = "";
+  let inCodeBlock = false;
+  let tableBuffer = [];
+  const pushCurrent = () => {
+    if (current.trim()) chunks.push(current);
+    current = "";
+  };
+  const appendLine = (line) => {
+    if (line.length > max) {
+      pushCurrent();
+      const chars = Array.from(line);
+      for (let i = 0; i < chars.length; i += max) {
+        const piece = chars.slice(i, i + max).join("");
+        if (piece.trim()) chunks.push(piece);
+      }
+      return;
+    }
+    if (!current) {
+      current = line;
+      return;
+    }
+    if (current.length + 1 + line.length > max) {
+      chunks.push(current);
+      current = line;
+    } else {
+      current = `${current}\n${line}`;
+    }
+  };
+  const flushTable = () => {
+    if (!tableBuffer.length) return;
+    const block = tableBuffer.join("\n");
+    tableBuffer = [];
+    if (block.length > max) {
+      for (const line of block.split("\n")) appendLine(line);
+      return;
+    }
+    if (!current) {
+      current = block;
+      return;
+    }
+    if (current.length + 1 + block.length > max) {
+      chunks.push(current);
+      current = block;
+    } else {
+      current = `${current}\n${block}`;
+    }
+  };
+  for (const line of lines) {
+    if (/^```/.test(line)) {
+      flushTable();
+      inCodeBlock = !inCodeBlock;
+      appendLine(line);
+      continue;
+    }
+    if (inCodeBlock) {
+      appendLine(line);
+      continue;
+    }
+    if (/^\|.+\|$/.test(line)) {
+      tableBuffer.push(line);
+      continue;
+    }
+    flushTable();
+    appendLine(line);
+  }
+  flushTable();
+  pushCurrent();
+  return chunks.length ? chunks : [clean];
+}
+
+// 出站文件按扩展名/大小选择 QQ 富媒体 file_type（1=图片 2=视频 3=语音 4=文件）
+const OUTBOUND_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]);
+const OUTBOUND_VIDEO_EXTS = new Set([".mp4"]);
+const OUTBOUND_VOICE_EXTS = new Set([".mp3", ".wav", ".ogg", ".silk"]);
+export function classifyOutboundFileType(fileName, size = 0) {
+  const m = /\.([A-Za-z0-9]+)$/.exec(String(fileName ?? "").trim());
+  const ext = m ? `.${m[1].toLowerCase()}` : "";
+  const bytes = Number(size) || 0;
+  if (OUTBOUND_IMAGE_EXTS.has(ext)) return bytes > 20 * 1024 * 1024 ? 4 : 1;
+  if (OUTBOUND_VIDEO_EXTS.has(ext)) return bytes > 30 * 1024 * 1024 ? 4 : 2;
+  if (OUTBOUND_VOICE_EXTS.has(ext)) return bytes > 20 * 1024 * 1024 ? 4 : 3;
+  return 4;
+}
+
+// 按文件头（magic bytes）识别图片真实扩展名；无法识别返回空字符串
+export function detectImageExtension(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return ".png";
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return ".jpg";
+  if (buf.length >= 6) {
+    const head = buf.subarray(0, 6).toString("latin1");
+    if (head === "GIF87a" || head === "GIF89a") return ".gif";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("latin1") === "RIFF" &&
+    buf.subarray(8, 12).toString("latin1") === "WEBP"
+  ) {
+    return ".webp";
+  }
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return ".bmp";
+  return "";
+}
+export function correctImageFileName(name, bytes) {
+  const realExt = detectImageExtension(bytes);
+  if (!realExt) return String(name || "");
+  const s = String(name || "");
+  const m = /^(.*)\.([A-Za-z0-9]+)$/.exec(s);
+  if (!m) return `${s}${realExt}`;
+  const curExt = `.${m[2].toLowerCase()}`;
+  if (curExt === realExt || (realExt === ".jpg" && curExt === ".jpeg")) return s;
+  return `${m[1]}${realExt}`;
 }
 
 // 从消息内容提取适合放进回执的简短任务摘要

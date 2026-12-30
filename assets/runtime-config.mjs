@@ -8,9 +8,14 @@ export const DEFAULT_LOCAL_COMMANDS = [
   { trigger: "任务进度,进度", action: "progress", replies: [], description: "查看当前会话的任务进度与最近完成", enabled: true },
   { trigger: "取消排队", action: "cancel", replies: [], description: "取消自己排队或正在处理的任务（可加序号：取消排队 2）", enabled: true },
   { trigger: "重试,重试上次", action: "retry", replies: [], description: "重试最近失败/超时的任务", enabled: true },
+  { trigger: "重置对话,新对话,清空上下文,new,reset,clear", action: "reset", replies: [], description: "清空当前会话上下文，开始新对话", enabled: true },
+  { trigger: "ping,bot-ping,延迟", action: "ping", replies: [], description: "检测机器人响应延迟", enabled: true },
+  { trigger: "版本,bot-version,version", action: "version", replies: [], description: "查看插件版本", enabled: true },
+  { trigger: "状态,bot-status,status,会话状态", action: "status", replies: [], description: "查看当前会话状态", enabled: true },
+  { trigger: "我是谁,bot-me,me,我的openid", action: "me", replies: [], description: "查看当前用户与群 OpenID", enabled: true },
   { trigger: "帮助,指令", action: "help", replies: [], description: "查看可用固定指令", enabled: true },
 ];
-const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "retry", "help", "text"]);
+const RUNTIME_ACTIONS = new Set(["queue", "progress", "cancel", "retry", "reset", "ping", "version", "status", "me", "help", "text"]);
 
 export function defaultRuntimeCommands() {
   return DEFAULT_LOCAL_COMMANDS.map((c) => ({ ...c, replies: [...c.replies] }));

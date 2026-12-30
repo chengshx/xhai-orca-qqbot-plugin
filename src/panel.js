@@ -23,13 +23,17 @@ const CONFIG_INPUT_IDS = [
   "groupMemoryPolicy",
   "groupRateLimitPerMinute",
   "groupQuietHours",
+  "groupPrompt",
+  "directPrompt",
+  "sendFileRestrictPaths",
+  "sendFileExtraRoots",
   "orcaCliPath",
 ];
 
 const ADVANCED_DEFAULTS = {
   replyPort: 17890,
   maxContextMessages: 10,
-  maxReplyChars: 1500,
+  maxReplyChars: 4000,
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
   maxAttachmentMB: 50,
@@ -42,6 +46,10 @@ const ADVANCED_DEFAULTS = {
   groupMemoryPolicy: "admin",
   groupRateLimitPerMinute: 10,
   groupQuietHours: "",
+  groupPrompt: "",
+  directPrompt: "",
+  sendFileRestrictPaths: false,
+  sendFileExtraRoots: "",
   autoStart: true,
   orcaCliPath: "",
 };
@@ -167,7 +175,7 @@ function val(id) {
 
 function setVal(id, value) {
   const node = $(id);
-  if (node) node.value = value ?? "";
+  if (node) node.value = typeof value === "boolean" ? String(value) : value ?? "";
 }
 
 let knownBots = [];

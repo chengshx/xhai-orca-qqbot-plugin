@@ -185,7 +185,7 @@
               </label>
               <label>
                 单条最大字数
-                <input id="maxReplyChars" type="number" min="200" max="2000" />
+                <input id="maxReplyChars" type="number" min="200" max="4500" />
               </label>
               <label>
                 任务超时（分）
@@ -240,6 +240,27 @@
               分群配置（每行：group_openid | 唤醒词(逗号分隔，留空=全局) | 续聊分钟(留空=全局) | 启用(1/0，留空=启用)）
               <textarea id="groupOverrides" rows="3" placeholder="3A86... | 小嘻,程小嘻 | 2 | 1" autocomplete="off"></textarea>
             </label>
+            <label>
+              群聊额外提示词（groupPrompt，按群聊场景生效）
+              <textarea id="groupPrompt" rows="2" placeholder="可选：群聊下的额外行为要求" autocomplete="off"></textarea>
+            </label>
+            <label>
+              私聊额外提示词（directPrompt，按私聊场景生效）
+              <textarea id="directPrompt" rows="2" placeholder="可选：私聊下的额外行为要求" autocomplete="off"></textarea>
+            </label>
+            <div class="grid2">
+              <label>
+                文件发送路径白名单
+                <select id="sendFileRestrictPaths">
+                  <option value="false">关闭（兼容，允许任意路径）</option>
+                  <option value="true">开启（仅附件目录 + 额外目录）</option>
+                </select>
+              </label>
+              <label>
+                额外允许发送的目录（每行一个，支持 ~）
+                <textarea id="sendFileExtraRoots" rows="2" placeholder="例如 D:\\WorkBuddy_WorkSpace" autocomplete="off"></textarea>
+              </label>
+            </div>
             <label class="check">
               <input id="autoStart" type="checkbox" />
               Orca 启动后自动启动连接器
