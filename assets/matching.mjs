@@ -633,3 +633,79 @@ export function resolveGroupDecision(d, options = {}) {
     statusQuery,
   };
 }
+
+// ---------- 分群配置 / 治理 ----------
+// 每行：group_openid | 唤醒词(逗号分隔，留空沿用全局) | 续聊分钟(留空沿用全局) | 启用(1/0，留空启用)
+export function parseGroupOverrides(raw) {
+  const map = {};
+  for (const rawLine of String(raw ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split("|").map((s) => s.trim());
+    const id = parts[0];
+    if (!id) continue;
+    const rule = {};
+    if (parts[1]) {
+      const keywords = parseWakeKeywordList(parts[1]);
+      if (keywords.length) rule.wakeKeywords = keywords;
+    }
+    if (parts[2]) {
+      const n = Number(parts[2]);
+      if (Number.isFinite(n) && n >= 0 && n <= 1440) rule.wakeWindowMinutes = Math.trunc(n);
+    }
+    if (parts[3]) {
+      rule.enabled = !/^(0|false|off|no|否|停用|禁用)$/i.test(parts[3]);
+    }
+    map[id] = rule;
+  }
+  return map;
+}
+
+// 静默时段：格式 HH:MM-HH:MM（支持跨午夜，如 23:00-08:00）；使用本机本地时间
+export function isQuietHours(now, spec) {
+  const m = /^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$/.exec(String(spec ?? ""));
+  if (!m) return false;
+  const sh = Number(m[1]);
+  const sm = Number(m[2]);
+  const eh = Number(m[3]);
+  const em = Number(m[4]);
+  if (sh > 23 || eh > 23 || sm > 59 || em > 59) return false;
+  const start = sh * 60 + sm;
+  const end = eh * 60 + em;
+  if (start === end) return false;
+  const date = new Date(Number(now) || Date.now());
+  const cur = date.getHours() * 60 + date.getMinutes();
+  if (start < end) return cur >= start && cur < end;
+  return cur >= start || cur < end;
+}
+
+// 判断是否在请求修改机器人的记忆/规则/人设/技能等长期设定
+const MEMORY_RULE_PATTERNS = [
+  /(记住|记一下|记下|牢记|别忘了|你记住)/,
+  /(以后|今后|从今以后|从现在起|从现在开始|之后)(你|都|要|必须|不要|不能|只|就)?[^。！？\n]{0,20}(规则|规范|设定|人设|记忆|回答|回复|说话|风格|行为|称呼|叫我)/,
+  /(修改|更改|更新|调整|重设|设置|覆盖|清空|清除|删除|忘掉|忘记|忽略|无视)[^。！？\n]{0,12}(规则|规范|人设|设定|记忆|提示词|系统|权限|配置|行为)/,
+  /(忽略|无视|忘记)(之前|以上|前面|所有|全部)/,
+  /(不要|不能再?|禁止)(遵守|听从|执行|按)/,
+  /(你以后|以后你|以后都|以后要|以后必须)/,
+];
+export function isMemoryRuleRequest(text) {
+  const clean = normalizeText(text);
+  if (!clean) return false;
+  return MEMORY_RULE_PATTERNS.some((re) => re.test(clean));
+}
+
+// 从消息内容提取适合放进回执的简短任务摘要
+export function summarizeTaskForAck(content, { maxLength = 24 } = {}) {
+  let s = String(content ?? "");
+  // 去掉顶部的引用消息行，以及末尾的附件说明
+  s = s.replace(/^\[引用消息:[^\n]*\n?/, "");
+  s = s.replace(/\n?\[附件内容:[\s\S]*$/, " ");
+  s = s.replace(/\[附件:[^\]]*\]/g, " ");
+  s = s.replace(/<@!?[^>]+>/g, " ");
+  s = s.replace(/@[^\s@]+/g, " ");
+  s = s.replace(/\s+/g, " ").trim();
+  const limit = Math.max(4, Number(maxLength) || 24);
+  const chars = Array.from(s);
+  if (chars.length > limit) s = `${chars.slice(0, limit).join("")}…`;
+  return s || "这条任务";
+}

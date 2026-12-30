@@ -14,8 +14,14 @@ const CONFIG_INPUT_IDS = [
   "taskTimeoutMinutes",
   "maxQueueLength",
   "maxAttachmentMB",
+  "attachmentMaxTotalMB",
   "attachmentRetentionDays",
   "taskProgressNotifyMinutes",
+  "adminOpenids",
+  "groupOverrides",
+  "groupMemoryPolicy",
+  "groupRateLimitPerMinute",
+  "groupQuietHours",
   "orcaCliPath",
 ];
 
@@ -26,8 +32,14 @@ const ADVANCED_DEFAULTS = {
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
   maxAttachmentMB: 50,
+  attachmentMaxTotalMB: 500,
   attachmentRetentionDays: 7,
   taskProgressNotifyMinutes: 2,
+  adminOpenids: "",
+  groupOverrides: "",
+  groupMemoryPolicy: "admin",
+  groupRateLimitPerMinute: 10,
+  groupQuietHours: "",
   autoStart: true,
   orcaCliPath: "",
 };
@@ -715,6 +727,7 @@ function renderDecisionRow(d) {
   if (d.quoted) parts.push(d.quoted === "bot" ? "引用机器人" : "引用他人");
   if (d.mentionedOther) parts.push("@他人");
   if (d.selfMentioned) parts.push("@机器人");
+  if (d.userRole && d.userRole !== "member") parts.push(`身份=${d.userRole}`);
   if (d.reason) parts.push(d.reason);
   const foot = el("div", "blocked-foot");
   const metaEl = el("span", "blocked-id", parts.join(" · ") || "—");

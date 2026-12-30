@@ -16,11 +16,15 @@ import {
   detectQuoteTarget,
   extractQuotedContent,
   isDuplicateTaskRequest,
+  isMemoryRuleRequest,
+  isQuietHours,
   isRealGroupWakeReason,
   isStatusQuery,
   matchWakeKeyword,
+  parseGroupOverrides,
   resolveGroupDecision,
   selectRelevantContext,
+  summarizeTaskForAck,
   taskDedupKey,
 } from "./matching.mjs";
 import {
@@ -78,8 +82,14 @@ const cfg = {
   taskTimeoutMinutes: 15,
   maxQueueLength: 20,
   maxAttachmentMB: 50,
+  attachmentMaxTotalMB: 500,
   attachmentRetentionDays: 7,
   taskProgressNotifyMinutes: 2,
+  adminOpenids: "",
+  groupOverrides: "",
+  groupMemoryPolicy: "admin",
+  groupRateLimitPerMinute: 10,
+  groupQuietHours: "",
   logFile: "logs/bridge.log",
   stateFile: "state.json",
   debug: false,
@@ -91,6 +101,56 @@ if (!cfg.apiBase) {
 const logPath = path.resolve(configDir, cfg.logFile);
 const statePath = path.resolve(configDir, cfg.stateFile);
 const replyWindowMs = Math.max(1, Number(cfg.replyWindowMinutes) || 59) * 60 * 1000;
+const groupOverrides = parseGroupOverrides(cfg.groupOverrides);
+const groupRateState = new Map();
+
+function getGroupRule(groupOpenid) {
+  return groupOverrides[String(groupOpenid || "")] || {};
+}
+function effectiveWakeKeywords(chatType, groupOpenid) {
+  if (chatType === "group") {
+    const rule = getGroupRule(groupOpenid);
+    if (Array.isArray(rule.wakeKeywords) && rule.wakeKeywords.length) return rule.wakeKeywords;
+  }
+  return runtimeCfg.wakeKeywords || [];
+}
+function effectiveWakeWindowMinutes(chatType, groupOpenid) {
+  if (chatType === "group") {
+    const rule = getGroupRule(groupOpenid);
+    if (Number.isFinite(rule.wakeWindowMinutes)) return rule.wakeWindowMinutes;
+  }
+  return Number(runtimeCfg.wakeWindowMinutes) || 0;
+}
+function resolveUserRole(chatType, d, userOpenid) {
+  if (chatType === "c2c") return "master";
+  const fromEvent = String(d?.author?.member_role || "").toLowerCase();
+  if (fromEvent === "owner" || fromEvent === "admin" || fromEvent === "member") return fromEvent;
+  const admins = String(cfg.adminOpenids || "")
+    .split(/[\s,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (userOpenid && admins.includes(String(userOpenid))) return "master";
+  return "member";
+}
+function memoryPolicyAllows(role) {
+  const policy = String(cfg.groupMemoryPolicy || "admin").toLowerCase();
+  if (policy === "all") return true;
+  if (policy === "master") return role === "master";
+  return role === "owner" || role === "admin" || role === "master";
+}
+function allowGroupMessageRate(groupOpenid) {
+  const limit = Math.max(0, Math.trunc(Number(cfg.groupRateLimitPerMinute) || 0));
+  if (!limit) return true;
+  const now = Date.now();
+  let entry = groupRateState.get(groupOpenid);
+  if (!entry || now - entry.windowStart >= 60000) {
+    entry = { windowStart: now, count: 0 };
+    groupRateState.set(groupOpenid, entry);
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
+}
 
 {
   const missing = [];
@@ -206,6 +266,9 @@ function pruneState(now = Date.now()) {
   }
   if (!Array.isArray(state.decisions)) state.decisions = [];
   else if (state.decisions.length > DECISION_MAX) state.decisions = state.decisions.slice(0, DECISION_MAX);
+  for (const [groupOpenid, entry] of groupRateState) {
+    if (!entry || now - entry.windowStart > 120000) groupRateState.delete(groupOpenid);
+  }
 }
 function loadState() {
   try {
@@ -344,6 +407,7 @@ function pushDecision(entry) {
     userOpenid: entry.userOpenid || "",
     content: truncate(entry.content || "", 140),
     eventType: entry.eventType || "",
+    userRole: entry.userRole || "",
     wakeReason: entry.wakeReason || "",
     keywordMatched: entry.keywordMatched || "",
     selfMentioned: Boolean(entry.selfMentioned),
@@ -491,9 +555,9 @@ async function resolveGatewayUrl() {
 
 // ---------- 卡片配置（Orca「QQ 消息」自动化 prompt 里的 [qqbot-config] 块） ----------
 const PHRASE_DEFAULTS = {
-  ack_immediate: ["收到，我这就去处理，弄好了回复你～"],
-  ack_queued: ["收到，前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
-  ack_duplicate: ["这条已经在排队/处理中啦，不用重复发哦，弄好我马上回复你～"],
+  ack_immediate: ["收到，我这就去处理「{task}」，弄好回复你～"],
+  ack_queued: ["收到，「{task}」前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
+  ack_duplicate: ["「{task}」已经在排队/处理中啦，不用重复发哦，弄好我马上回复你～"],
   queue_title: ["📋 当前任务队列"],
   queue_empty: ["现在队列是空的，随时可以派活～"],
   queue_full: ["我手头排队的任务有点多，等前面的处理完再叫我吧～"],
@@ -506,6 +570,7 @@ const PHRASE_DEFAULTS = {
   cancel_not_mine: ["这条任务不是你发起的，只有发起人本人才能取消哦～"],
   cancel_out_of_range: ["队列里没有第 {pos} 条哦，发「查看队列」看看当前排到哪了～"],
   retry_none: ["没有找到你可重试的失败任务哦～"],
+  memory_denied: ["抱歉，群聊里不能修改我的记忆、规则或人设，这类设置需要主人私聊或群主/管理员确认哦～"],
   task_timeout: ["不好意思，这条处理超时了，麻烦再发一次，我马上重试～"],
   task_failed: ["不好意思，这条没处理成功，稍后再发我试试吧～"],
   task_progress_notice: ["这条任务还在处理中，已经等待约 {minutes} 分钟，请再稍等一下～"],
@@ -617,6 +682,8 @@ function refreshRuntimeConfig() {
 const INBOUND_ATTACHMENTS_DIR = path.join(configDir, "attachments");
 const INBOUND_ATTACHMENT_MAX_MB = Math.min(200, Math.max(1, Number(cfg.maxAttachmentMB) || 50));
 const INBOUND_ATTACHMENT_MAX_BYTES = INBOUND_ATTACHMENT_MAX_MB * 1024 * 1024;
+const INBOUND_ATTACHMENT_MAX_TOTAL_MB = Math.min(5000, Math.max(50, Number(cfg.attachmentMaxTotalMB) || 500));
+const INBOUND_ATTACHMENT_MAX_TOTAL_BYTES = INBOUND_ATTACHMENT_MAX_TOTAL_MB * 1024 * 1024;
 const INBOUND_ATTACHMENT_RETENTION_DAYS = Math.min(90, Math.max(1, Number(cfg.attachmentRetentionDays) || 7));
 const INBOUND_ATTACHMENT_TTL_MS = INBOUND_ATTACHMENT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 function safeAttachmentName(name, fallback) {
@@ -631,15 +698,33 @@ function cleanupOldAttachments() {
   try {
     if (!fs.existsSync(INBOUND_ATTACHMENTS_DIR)) return;
     const now = Date.now();
+    const files = [];
+    let total = 0;
     for (const name of fs.readdirSync(INBOUND_ATTACHMENTS_DIR)) {
       const filePath = path.join(INBOUND_ATTACHMENTS_DIR, name);
       try {
         const stat = fs.statSync(filePath);
-        if (stat.isFile() && now - stat.mtimeMs > INBOUND_ATTACHMENT_TTL_MS) {
+        if (!stat.isFile()) continue;
+        if (now - stat.mtimeMs > INBOUND_ATTACHMENT_TTL_MS) {
           fs.rmSync(filePath, { force: true });
+          continue;
         }
+        files.push({ filePath, size: stat.size, mtimeMs: stat.mtimeMs });
+        total += stat.size;
       } catch {
         /* ignore single file */
+      }
+    }
+    if (total <= INBOUND_ATTACHMENT_MAX_TOTAL_BYTES) return;
+    // 超出总容量上限时，从最旧的附件开始清理
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of files) {
+      if (total <= INBOUND_ATTACHMENT_MAX_TOTAL_BYTES) break;
+      try {
+        fs.rmSync(item.filePath, { force: true });
+        total -= item.size;
+      } catch {
+        /* ignore */
       }
     }
   } catch {
@@ -695,6 +780,7 @@ async function downloadInboundAttachment(att, { msgId, index }) {
     const safeName = safeAttachmentName(displayName, defaultName);
     const outPath = path.join(INBOUND_ATTACHMENTS_DIR, `${hash}-${safeName}`);
     await fs.promises.writeFile(outPath, buf);
+    cleanupOldAttachments();
     return {
       kind: isVoice ? "voice-file" : "file",
       name: displayName,
@@ -869,16 +955,19 @@ async function handleMessage(chatType, d, opts = {}) {
   if (!content) content = "(空消息)";
 
   const quoteLog = detectQuoteTarget(d, state.botRefs?.[chatKey] || []);
+  const userRole = opts.userRole || resolveUserRole(chatType, d, userOpenid);
+  const wakeKeywords = effectiveWakeKeywords(chatType, groupOpenid);
   const decisionBase = {
     msgId,
     chatType,
     chatKey,
     userName,
     userOpenid,
+    userRole,
     content,
     eventType,
     wakeReason,
-    keywordMatched: matchWakeKeyword(analysis.matchText, runtimeCfg.wakeKeywords || []) || "",
+    keywordMatched: matchWakeKeyword(analysis.matchText, wakeKeywords) || "",
     selfMentioned: analysis.selfMentioned || quoteLog.quotedBot,
     mentionedOther: analysis.mentionedOther || quoteLog.quotedOther,
     quoted: quoteLog.quotedBot ? "bot" : quoteLog.quotedOther ? "other" : "",
@@ -895,11 +984,33 @@ async function handleMessage(chatType, d, opts = {}) {
     log("info", `忽略重复的 QQ ${chatType} 事件：msg_id=${msgId}`);
     return;
   }
+  if (chatType === "group" && getGroupRule(groupOpenid).enabled === false) {
+    const now = Date.now();
+    state.seen[msgId] = now;
+    pruneState(now);
+    saveState();
+    pushDecision({ ...decisionBase, outcome: "ignored", reason: "该群已停用（分群配置）" });
+    log("info", `群已停用，忽略消息：msg_id=${msgId} group_openid=${groupOpenid}`);
+    return;
+  }
+  if (chatType === "group" && !allowGroupMessageRate(groupOpenid)) {
+    const now = Date.now();
+    state.seen[msgId] = now;
+    pruneState(now);
+    saveState();
+    pushDecision({
+      ...decisionBase,
+      outcome: "ignored",
+      reason: `触发群聊限流（${Math.trunc(Number(cfg.groupRateLimitPerMinute) || 0)} 条/分钟）`,
+    });
+    log("info", `群聊触发限流，忽略消息：msg_id=${msgId} group_openid=${groupOpenid}`);
+    return;
+  }
 
   if (!opts.localCommandChecked) {
     const localCmd = detectLocalCommand(analysis, {
       commands: runtimeCfg.commands,
-      wakeKeywords: runtimeCfg.wakeKeywords || [],
+      wakeKeywords,
       requireWake: false,
     });
     if (localCmd) {
@@ -910,14 +1021,14 @@ async function handleMessage(chatType, d, opts = {}) {
         (wakeReason === "mention" ||
           wakeReason === "keyword" ||
           analysis.selfMentioned ||
-          Boolean(findWakeKeyword(analysis.matchText)))
+          Boolean(matchWakeKeyword(analysis.matchText, wakeKeywords)))
       ) {
         state.groupWindows[groupOpenid] = now;
       }
       pruneState(now);
       saveState();
       pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
-      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName });
+      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole });
       return;
     }
   }
@@ -926,7 +1037,7 @@ async function handleMessage(chatType, d, opts = {}) {
   const hasActiveWork =
     Boolean(state.activeTasks[chatKey]) ||
     (Array.isArray(state.queues[chatKey]) && state.queues[chatKey].length > 0);
-  if (hasActiveWork && isStatusQuery(matchText, runtimeCfg.wakeKeywords || [])) {
+  if (hasActiveWork && isStatusQuery(matchText, wakeKeywords)) {
     const now = Date.now();
     state.seen[msgId] = now;
     if (chatType === "group" && isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
@@ -941,7 +1052,27 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  const wakeKeywords = runtimeCfg.wakeKeywords || [];
+  // 群聊记忆/规则修改防护：按 groupMemoryPolicy 限制发起人身份
+  if (chatType === "group" && !memoryPolicyAllows(userRole) && isMemoryRuleRequest(matchText)) {
+    const now = Date.now();
+    state.seen[msgId] = now;
+    pruneState(now);
+    saveState();
+    pushDecision({
+      ...decisionBase,
+      outcome: "ignored",
+      reason: `非管理员请求修改记忆/规则（角色=${userRole}，策略=${cfg.groupMemoryPolicy}）`,
+    });
+    log("info", `拦截群成员修改记忆/规则请求：msg_id=${msgId} role=${userRole} policy=${cfg.groupMemoryPolicy}`);
+    if (wakeReason === "mention" || wakeReason === "keyword" || wakeReason === "retry") {
+      await sendCommandReply(chatType, target, msgId, pickPhrase("memory_denied"), {
+        mentionOpenid: userOpenid,
+        userName: userName || "",
+      });
+    }
+    return;
+  }
+
   const classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
   let duplicateTask = false;
   if (classification.lane === "task") {
@@ -977,6 +1108,7 @@ async function handleMessage(chatType, d, opts = {}) {
     userOpenid,
     groupOpenid,
     userName,
+    userRole,
     wakeReason,
     eventType,
     content,
@@ -1012,6 +1144,7 @@ function buildPayload(norm, lane, contextText, queue = null) {
     user_openid: norm.userOpenid,
     group_openid: norm.groupOpenid,
     user_name: norm.userName,
+    user_role: norm.userRole || "",
     wake_reason: norm.wakeReason,
     lane,
     msg_id: norm.msgId,
@@ -1694,6 +1827,7 @@ async function cancelActiveTask({ chatType, target, chatKey, msgId, userOpenid, 
 
 async function handleLocalCommand(match, info) {
   const { chatType, target, chatKey, msgId, userOpenid, userName } = info;
+  const userRole = info.userRole || resolveUserRole(chatType, null, userOpenid);
   const mentionOpts = { mentionOpenid: userOpenid, userName: userName || "" };
   if (match.action === "queue") {
     await sendCommandReply(chatType, target, msgId, formatQueueStatus(chatKey), mentionOpts);
@@ -1746,6 +1880,7 @@ async function handleLocalCommand(match, info) {
         userOpenid,
         groupOpenid: chatType === "group" ? target : "",
         userName,
+        userRole,
         wakeReason: "retry",
         eventType: chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
         content: String(failed.retryContent || "").trim(),
@@ -1824,6 +1959,7 @@ async function enqueueTask(norm, classification) {
   const chatKey = norm.chatKey;
   const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
   const active = state.activeTasks[chatKey];
+  const taskSummary = summarizeTaskForAck(norm.content);
   // 同一用户重复发送相同/近似请求：不重复占用队列，回复一条提醒即可
   if (norm.dedupKey) {
     const existing = [active?.task, ...waiting].filter(Boolean);
@@ -1836,7 +1972,7 @@ async function enqueueTask(norm, classification) {
       saveState();
       log("info", `忽略重复任务：msg_id=${norm.msgId}（与 msg_id=${dup.msgId} 重复）`);
       try {
-        await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, pickPhrase("ack_duplicate", { user: norm.userName || "朋友" }), {
+        await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, pickPhrase("ack_duplicate", { user: norm.userName || "朋友", task: taskSummary }), {
           mentionOpenid: norm.userOpenid,
           userName: norm.userName || "",
         });
@@ -1871,6 +2007,7 @@ async function enqueueTask(norm, classification) {
     target: norm.target,
     userOpenid: norm.userOpenid,
     userName: norm.userName,
+    userRole: norm.userRole || "",
     wakeReason: norm.wakeReason,
     eventType: norm.eventType,
     content: norm.content,
@@ -1910,8 +2047,8 @@ async function enqueueTask(norm, classification) {
   );
   const ackText =
     ahead > 0
-      ? pickPhrase("ack_queued", { ahead, user: norm.userName || "朋友" })
-      : pickPhrase("ack_immediate", { ahead: 0, user: norm.userName || "朋友" });
+      ? pickPhrase("ack_queued", { ahead, user: norm.userName || "朋友", task: taskSummary })
+      : pickPhrase("ack_immediate", { ahead: 0, user: norm.userName || "朋友", task: taskSummary });
   try {
     await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, ackText, {
       mentionOpenid: norm.userOpenid,
@@ -1999,6 +2136,7 @@ async function dispatchNext(chatKey) {
     userOpenid: task.userOpenid,
     groupOpenid: chatKey.startsWith("group:") ? task.target : "",
     userName: task.userName,
+    userRole: task.userRole || "",
     wakeReason: task.wakeReason,
     eventType: task.eventType,
     content: task.content,
@@ -2215,10 +2353,32 @@ async function handleGroupFullMessage(d) {
   }
 
   const now = Date.now();
-  const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
+  const userRole = resolveUserRole("group", d, userOpenid);
+  if (getGroupRule(groupOpenid).enabled === false) {
+    state.seen[msgId] = now;
+    pruneState(now);
+    saveState();
+    pushDecision({
+      msgId,
+      chatType: "group",
+      chatKey,
+      userName,
+      userOpenid,
+      userRole,
+      content: content || "(空消息)",
+      eventType: "GROUP_MESSAGE_CREATE",
+      outcome: "ignored",
+      reason: "该群已停用（分群配置）",
+    });
+    log("debug", `群已停用，忽略消息：msg_id=${msgId} group_openid=${groupOpenid}`);
+    return;
+  }
+  const wakeKeywords = effectiveWakeKeywords("group", groupOpenid);
+  const windowMinutes = effectiveWakeWindowMinutes("group", groupOpenid);
+  const windowMs = Math.max(0, Number(windowMinutes) || 0) * 60 * 1000;
   const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
   const decision = resolveGroupDecision(d, {
-    wakeKeywords: runtimeCfg.wakeKeywords || [],
+    wakeKeywords,
     selfNames: botUsername ? [botUsername] : [],
     botRefs: state.botRefs?.[chatKey] || [],
     lastWakeAt: lastActive,
@@ -2233,6 +2393,7 @@ async function handleGroupFullMessage(d) {
     chatKey,
     userName,
     userOpenid,
+    userRole,
     content: content || "(空消息)",
     eventType: "GROUP_MESSAGE_CREATE",
     wakeReason,
@@ -2261,7 +2422,7 @@ async function handleGroupFullMessage(d) {
       selfMentioned === analysis.selfMentioned ? analysis : { ...analysis, selfMentioned },
       {
         commands: runtimeCfg.commands,
-        wakeKeywords: runtimeCfg.wakeKeywords || [],
+        wakeKeywords,
         requireWake: true,
       },
     );
@@ -2278,15 +2439,18 @@ async function handleGroupFullMessage(d) {
         msgId,
         userOpenid,
         userName,
+        userRole,
       });
       return;
     }
   }
 
-  if (!wakeReason || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(analysis.matchText))) {
+  const quietBlocked = wakeReason === "followup" && isQuietHours(now, cfg.groupQuietHours);
+  if (!wakeReason || quietBlocked || (wakeReason === "followup" && !hasAttachments && shouldSkipFollowup(analysis.matchText))) {
     let ignoreReason = "未命中唤醒条件";
     if (quote.quotedOther) ignoreReason = "引用他人消息，不续聊";
     else if (mentionedOther) ignoreReason = analysis.mentionAll ? "@全体成员，不续聊" : "@其他群友/机器人，不续聊";
+    else if (quietBlocked) ignoreReason = `静默时段（${cfg.groupQuietHours}）忽略续聊消息`;
     else if (wakeReason === "followup") ignoreReason = "续聊附和/空消息已跳过";
     else if (windowMs <= 0) ignoreReason = "未命中唤醒词（续聊已关闭）";
     appendContext(chatKey, {
