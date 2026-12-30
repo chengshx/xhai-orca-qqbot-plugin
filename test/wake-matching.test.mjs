@@ -2,15 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   analyzeMessage,
+  classifyMessage,
   detectLocalCommand,
+  isDuplicateTaskRequest,
+  isLiteralMentionOther,
   isRealGroupWakeReason,
+  isStatusQuery,
   isWithinWakeWindow,
   matchWakeKeyword,
   normalizeCommandText,
   normalizeText,
   parseWakeKeywordList,
   resolveGroupWakeReason,
+  selectRelevantContext,
   stripWakeKeywords,
+  taskDedupKey,
   validateWakeKeywords,
 } from "../assets/matching.mjs";
 
@@ -47,6 +53,42 @@ test("不误唤醒更长包含词", () => {
   ]) {
     assert.equal(matchWakeKeyword(text, DEFAULT_KEYWORDS), null, text);
   }
+});
+
+test("中文唤醒词无空格：小嘻帮我查一下 可命中，名词后缀仍不误唤醒", () => {
+  const kw = ["小嘻"];
+  assert.equal(matchWakeKeyword("小嘻帮我查一下", kw), "小嘻");
+  assert.equal(matchWakeKeyword("小嘻何翠兰账号的密码", kw), "小嘻");
+  assert.equal(matchWakeKeyword("小嘻，帮我查一下", kw), "小嘻");
+  assert.equal(matchWakeKeyword("小嘻说的", kw), null);
+  assert.equal(matchWakeKeyword("小嘻的猫", kw), null);
+  assert.equal(stripWakeKeywords("小嘻帮我查一下", kw), "帮我查一下");
+  assert.equal(normalizeCommandText("小嘻，帮我查一下", kw), "帮我查一下");
+  assert.equal(matchWakeKeyword("我的小助理朋友", DEFAULT_KEYWORDS), null);
+  assert.equal(matchWakeKeyword("小助理员", DEFAULT_KEYWORDS), null);
+  assert.equal(matchWakeKeyword("小助理的猫", DEFAULT_KEYWORDS), null);
+  assert.equal(matchWakeKeyword("小助理 帮我查一下", DEFAULT_KEYWORDS), "小助理");
+});
+
+test("任务去重：相同请求与催促后缀算重复，新增信息不算重复", () => {
+  const kw = ["小嘻"];
+  assert.equal(
+    taskDedupKey("小嘻 帮我查一下这个业务单的经办人012612290000250", kw),
+    taskDedupKey("帮我查一下这个业务单的经办人012612290000250。", kw),
+  );
+  const a = taskDedupKey("给我一个测试环境没有 名下没有 投票的openid", kw);
+  const b = taskDedupKey("给我一个测试环境没有  名下没有 投票的openid 你弄一下这个。", kw);
+  assert.equal(isDuplicateTaskRequest(a, b), true);
+  const c = taskDedupKey("给我一个测试环境没有 名下没有 投票的openid 还要一个有房产的", kw);
+  assert.equal(isDuplicateTaskRequest(a, c), false);
+  assert.equal(
+    isDuplicateTaskRequest(taskDedupKey("帮我查一下", kw), taskDedupKey("帮我查一下谢谢", kw)),
+    false,
+  );
+  assert.equal(
+    isDuplicateTaskRequest(taskDedupKey("[附件: C059AB75C1B1D130928FD17EBB479F99.png]"), taskDedupKey("[附件: C059AB75C1B1D130928FD17EBB479F99.png]")),
+    true,
+  );
 });
 
 test("英文/数字词边界：AI 不命中 said/email", () => {
@@ -187,10 +229,9 @@ test("群友昵称=小助理/小助理的猫/程少的小助理 不唤醒也不�
   );
 });
 
-test("@机器人 正常唤醒（is_you / bot / <@!id>）", () => {
+test("@机器人 正常唤醒（is_you / <@!id>）", () => {
   const variants = [
     { content: "<@!bot9> 帮我查一下", mentions: [{ member_openid: "bot9", member_nickname: "小助理", is_you: true }] },
-    { content: "<@bot9> 帮我查一下", mentions: [{ id: "bot9", member_nickname: "机器人", bot: true }] },
     {
       content: "<@!bot9> 帮我查一下",
       mentions: [{ member_openid: "bot9", member_nickname: "小助理", is_you: true, bot: true }],
@@ -267,6 +308,51 @@ test("<@!id> 与 <@all> mention 解析；不生成「成员」占位参与匹配
   );
 });
 
+test("群里 @ 其他机器人（bot:true 但 is_you:false）不唤醒、不触发指令、不算续聊", () => {
+  const analysis = analyzeMessage({
+    content: "<@!bot2> 帮我查一下这个业务单",
+    mentions: [
+      {
+        member_openid: "bot2",
+        member_nickname: "程少的私人助理",
+        bot: true,
+        is_you: false,
+        scope: "single",
+      },
+    ],
+  });
+  assert.equal(analysis.selfMentioned, false);
+  assert.equal(analysis.mentionedOther, true);
+  assert.equal(analysis.otherMentions.length, 1);
+  assert.equal(analysis.matchText, "帮我查一下这个业务单");
+  assert.equal(analysis.displayContent, "@程少的私人助理 帮我查一下这个业务单");
+  assert.equal(matchWakeKeyword(analysis.matchText, ["小嘻"]), null);
+  assert.equal(
+    resolveGroupWakeReason({
+      selfMentioned: analysis.selfMentioned,
+      keywordMatched: false,
+      mentionedOther: analysis.mentionedOther,
+      lastWakeAt: 1000,
+      now: 2000,
+      windowMs: 600000,
+    }),
+    "",
+  );
+
+  const otherBotHelp = analyzeMessage({
+    content: "<@!bot2> 帮助",
+    mentions: [{ member_openid: "bot2", member_nickname: "程少的私人助理", bot: true, is_you: false }],
+  });
+  assert.equal(
+    detectLocalCommand(otherBotHelp, {
+      commands: DEFAULT_COMMANDS,
+      wakeKeywords: ["小嘻"],
+      requireWake: true,
+    }),
+    null,
+  );
+});
+
 test("「@机器人 帮助」触发本地指令，「@张三 帮助」不触发", () => {
   const botHelp = analyzeMessage({
     content: "<@!bot9> 帮助",
@@ -283,7 +369,7 @@ test("「@机器人 帮助」触发本地指令，「@张三 帮助」不触发"
 
   const botQueue = analyzeMessage({
     content: "<@!bot9> 查看队列",
-    mentions: [{ member_openid: "bot9", member_nickname: "小助理", bot: true }],
+    mentions: [{ member_openid: "bot9", member_nickname: "小助理", bot: true, is_you: true }],
   });
   assert.equal(
     detectLocalCommand(botQueue, {
@@ -341,6 +427,96 @@ test("「@机器人 帮助」触发本地指令，「@张三 帮助」不触发"
       requireWake: true,
     })?.action,
     "queue",
+  );
+});
+
+test("纯文本 @群友 不触发续聊；@机器人/@唤醒词 不误判", () => {
+  const opts = { selfNames: ["程小嘻（鹏业）"], wakeKeywords: ["小嘻"] };
+  assert.equal(isLiteralMentionOther("@倾心丶 什么情况下 配了权限 不给菜单啊", opts), true);
+  assert.equal(isLiteralMentionOther("@张三 帮我看看", opts), true);
+  assert.equal(isLiteralMentionOther("@程小嘻（鹏业） 帮我看看", opts), false);
+  assert.equal(isLiteralMentionOther("@小嘻 帮我看看", opts), false);
+  assert.equal(isLiteralMentionOther("帮我看看 @张三", opts), false);
+  assert.equal(isLiteralMentionOther("普通消息", opts), false);
+});
+
+test("消息分类：续聊一律走 chat 通道，不进任务队列/不回执", () => {
+  const opts = { wakeKeywords: ["小嘻"], wakeReason: "followup" };
+  for (const text of [
+    "你这个都没有对应的sql你指望它快？",
+    "帮我查一下这个业务单的经办人012612290000250",
+    "能不能快一点。",
+    "[附件: C059AB75C1B1D130928FD17EBB479F99.png]",
+  ]) {
+    const result = classifyMessage(text, opts);
+    assert.equal(result.lane, "chat", text);
+    assert.equal(result.reason, "followup", text);
+  }
+});
+
+test("消息分类：@/关键词唤醒仍区分 task/chat，催促/长闲聊不算任务", () => {
+  const kw = ["小嘻"];
+  assert.equal(classifyMessage("小嘻 帮我查一下这个业务单", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "task");
+  assert.equal(classifyMessage("能不能快一点。", { wakeKeywords: kw, wakeReason: "mention" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 能不能快一点", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 你好", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 帮我 看看这个", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "task");
+  // 去掉长度阈值和弱问答词：长闲聊/普通提问默认 chat
+  assert.equal(
+    classifyMessage("小嘻 你今天怎么这么慢我都等了好久了前面还有人在排队吗", { wakeKeywords: kw, wakeReason: "keyword" }).lane,
+    "chat",
+  );
+  assert.equal(classifyMessage("小嘻 这个是什么", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 为什么会这样", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 请问怎么部署", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "chat");
+  assert.equal(classifyMessage("小嘻 帮我分析一下这个报错", { wakeKeywords: kw, wakeReason: "keyword" }).lane, "task");
+});
+
+test("催促/进度类消息识别", () => {
+  const kw = ["小嘻"];
+  for (const text of [
+    "能不能快一点。",
+    "快一点",
+    "好了吗",
+    "弄好了没",
+    "还要多久",
+    "多久能好",
+    "进度怎么样",
+    "到哪一步了",
+    "在干嘛",
+    "小嘻 好了没",
+  ]) {
+    assert.equal(isStatusQuery(text, kw), true, text);
+  }
+  for (const text of ["帮我查一下", "能不能帮我查一下", "你好", "小嘻 帮我整理一下进度报告", "进度报告发我"]) {
+    assert.equal(isStatusQuery(text, kw), false, text);
+  }
+});
+
+test("上下文裁剪：保留当前发言人、机器人回复和少量他人背景", () => {
+  const ctx = [
+    { role: "user", name: "张三", text: "闲聊1", ts: 1 },
+    { role: "user", name: "李四", text: "问题", ts: 2, msgId: "m2" },
+    { role: "assistant", text: "回复", ts: 3 },
+    { role: "user", name: "李四", text: "追问", ts: 4, msgId: "m4" },
+    { role: "user", name: "王五", text: "闲聊2", ts: 5 },
+    { role: "user", name: "王五", text: "闲聊3", ts: 6 },
+    { role: "assistant", text: "回复2", ts: 7 },
+  ];
+  const picked = selectRelevantContext(ctx, { speaker: "李四", limit: 10, maxOther: 2 });
+  assert.deepEqual(
+    picked.map((m) => m.text),
+    ["问题", "回复", "追问", "闲聊2", "闲聊3", "回复2"],
+  );
+  const excluded = selectRelevantContext(ctx, { speaker: "李四", limit: 10, maxOther: 0, excludeMsgId: "m4" });
+  assert.deepEqual(
+    excluded.map((m) => m.text),
+    ["问题", "回复", "回复2"],
+  );
+  const before = selectRelevantContext(ctx, { speaker: "李四", limit: 10, maxOther: 0, maxUserTs: 3 });
+  assert.deepEqual(
+    before.map((m) => m.text),
+    ["问题", "回复"],
   );
 });
 

@@ -140,7 +140,10 @@ function sortedKeywords(keywords) {
 
 // 词边界规则：
 // - 英文/数字/下划线边界：关键词首尾若是 [A-Za-z0-9_]，相邻字符不能是 [A-Za-z0-9_]
-// - 中文边界：关键词首尾若是汉字，相邻字符不能是汉字（避免「小助理」命中「小助理员」「我的小助理朋友」）
+// - 中文左边界：关键词前一个字符不能是汉字（避免「我的小助理朋友」）
+// - 中文右边界：允许直接跟动作/请求（如「小嘻帮我查一下」不再要求空格），
+//   但排除常见名词延展后缀（避免「小助理员」「小助理的猫」等误唤醒）
+const HAN_RIGHT_BLOCK = "(?:员|的|地|得|们|者|性|化|家|说|同|助|酱|猫|狗|工|总|朋友|老师|同学|先生|小姐|宝宝|宝贝|机器人)";
 export function buildKeywordPattern(keyword, { global = false } = {}) {
   const norm = normalizeText(keyword);
   if (!norm) return null;
@@ -149,7 +152,12 @@ export function buildKeywordPattern(keyword, { global = false } = {}) {
   const rightClass = boundaryClass(chars[chars.length - 1]);
   let pattern = escapeRegExp(norm);
   if (leftClass) pattern = `(?<!${leftClass})${pattern}`;
-  if (rightClass) pattern = `${pattern}(?!${rightClass})`;
+  if (rightClass) {
+    pattern =
+      rightClass === "\\p{Script=Han}"
+        ? `${pattern}(?!${HAN_RIGHT_BLOCK})`
+        : `${pattern}(?!${rightClass})`;
+  }
   return new RegExp(pattern, global ? "gu" : "u");
 }
 
@@ -184,8 +192,25 @@ export function normalizeCommandText(text, wakeKeywords = []) {
 }
 
 // ---------- mention 解析 ----------
+// QQ GroupMentionsUser 里 is_you 才表示「@ 的是当前机器人」；
+// bot 只表示「被 @ 的成员是机器人」，群里有多个机器人时 @ 其他机器人也会 bot:true，
+// 不能据此判定为唤醒自己。
 export function isSelfMention(mention) {
-  return Boolean(mention && (mention.is_you === true || mention.bot === true));
+  return Boolean(mention && mention.is_you === true);
+}
+
+// 部分场景下 @群友 可能以纯文本「@昵称」出现（没有 mention 元数据 / 占位符）。
+// 续聊判定时，若消息以 @ 开头且明显不是 @ 当前机器人或唤醒词，视为 @ 其他人，不续聊。
+export function isLiteralMentionOther(text, { selfNames = [], wakeKeywords = [] } = {}) {
+  const m = /^@([^\s@]+)/.exec(String(text ?? "").trim());
+  if (!m) return false;
+  const name = normalizeText(m[1]);
+  if (!name) return false;
+  const botNames = (Array.isArray(selfNames) ? selfNames : []).map(normalizeText).filter(Boolean);
+  if (botNames.some((n) => name === n || name.startsWith(n) || n.startsWith(name))) return false;
+  const kws = (Array.isArray(wakeKeywords) ? wakeKeywords : []).map(normalizeText).filter(Boolean);
+  if (kws.some((k) => name.includes(k))) return false;
+  return true;
 }
 
 function mentionNickname(mention) {
@@ -335,6 +360,130 @@ export function detectLocalCommand(input, options = {}) {
     }
   }
   return null;
+}
+
+// ---------- 消息分类：任务型（进队列+ack） vs 闲聊/简单问答（即时通道） ----------
+const CHAT_ONLY_RE = /^(你好|您好|哈喽|嗨|hi|hello|在吗|在不在|在么|在嘛|早|早上好|上午好|中午好|下午好|晚上好|晚安|谢谢|多谢|感谢|辛苦|辛苦了|哈哈+|嘿嘿+|嘻嘻+|嗯+|哦+|噢+|好的?|好滴|收到|明白|了解|ok|okay|行|可以|没问题|你是谁|你叫什么(名字)?|你(会|能)(帮我)?(做|干)?(点)?(什么|啥)|你好吗|最近怎么样|在干嘛|测试|test)$/i;
+const TASK_WORDS = [
+  "帮我",
+  "帮忙",
+  "请帮",
+  "查一下",
+  "查查",
+  "查下",
+  "搜索",
+  "搜一下",
+  "写一",
+  "写个",
+  "写段",
+  "写份",
+  "改写",
+  "修改",
+  "翻译",
+  "总结",
+  "归纳",
+  "解释",
+  "分析",
+  "对比",
+  "推荐",
+  "生成",
+  "列出",
+  "计算",
+  "检查",
+  "排查",
+  "整理",
+  "规划",
+  "优化",
+  "调试",
+  "设计",
+  "润色",
+  "提取",
+  "举例",
+  "可以帮",
+  "找一下",
+  "找找",
+  "做个",
+  "画个",
+  "画一",
+  "安排一下",
+  "提醒我",
+];
+export function classifyMessage(text, { wakeKeywords = [], wakeReason = "" } = {}) {
+  // 续聊消息一律走即时通道：是否在叫机器人、要不要回复交给 Orca 判断。
+  // 不进任务队列、不发「收到」回执，避免群聊闲聊堆积成任务。
+  if (wakeReason === "followup") return { lane: "chat", reason: "followup" };
+  const clean = stripWakeKeywords(text, wakeKeywords).trim();
+  const bare = clean.replace(/[\s,，。.!！?？~～、]+$/g, "").trim();
+  if (!bare) return { lane: "chat", reason: "empty" };
+  if (CHAT_ONLY_RE.test(bare)) return { lane: "chat", reason: "chat phrase" };
+  const lower = clean.toLowerCase();
+  const hit = TASK_WORDS.find((w) => lower.includes(w.toLowerCase()));
+  if (hit) return { lane: "task", reason: `task word:${hit}` };
+  // 没有明确任务动词的默认走即时通道：宁可让 Orca 直接回答/判断，也不轻易占用任务队列。
+  return { lane: "chat", reason: "no task intent" };
+}
+
+// 催促/进度类消息：有进行中或排队任务时由连接器直接回复进度，不转发 Orca、不入队
+const STATUS_QUERY_PATTERNS = [
+  /^(?:你|那个|任务)?(?:能不能|可不可以|可以|能)?(?:快一点|快点|赶紧|尽快|快些|抓紧点?)(?:吗|呗|吧|行吗|可以吗|好吗|啊|呀)?$/,
+  /^(?:你|那个|任务)?(?:都|已经)?(?:好了|弄好了|处理好了|完成了?|做完)(?:了)?(?:没|吗|没有|么)?(?:啊|呀|呢)?$/,
+  /^(?:你|那个|任务)?(?:还要|要|得|需要)?多久(?:才|能)?(?:好|弄好|完成|处理完|出来)?(?:啊|呀|吗|呢)?$/,
+  /^(?:现在)?(?:在)?(?:干嘛|做什么|干什么)(?:呢|啊|呀)?$/,
+  /^(?:现在|目前|任务)?(?:的)?(?:进度|进展)(?:怎么样|如何|呢|到哪了|到哪一步了?)?$/,
+  /^(?:现在|目前)?(?:到哪(?:里)?了|到哪一步了|进展如何|怎么样了|咋样了|啥情况了?)$/,
+];
+export function isStatusQuery(text, wakeKeywords = []) {
+  const clean = normalizeCommandText(text, wakeKeywords);
+  if (!clean) return false;
+  return STATUS_QUERY_PATTERNS.some((re) => re.test(clean));
+}
+
+// ---------- 任务去重 ----------
+// 归一化请求文本：去掉唤醒词、空白与标点，用于判断重复任务
+export function taskDedupKey(text, wakeKeywords = []) {
+  return normalizeCommandText(text, wakeKeywords)
+    .replace(/[\s,，。.!！?？~～、:：;；\-—_=（）()【】\[\]{}"'“”‘’]+/g, "")
+    .toLowerCase();
+}
+
+const DUP_FILLER_RE = /^(?:你|您|请|麻烦|帮我|帮忙|那就|再|顺便|赶紧|尽快|快点|快一点|一下|下|弄|搞|做|处理|看看|看|这个|那个|吧|呗|啊|呀|哦|哈|嘛|急|谢谢|辛苦|了|的)+$/;
+
+// 判断两条请求是否重复：完全相同，或一条只是另一条加上「你弄一下这个」这类语气/催促后缀
+export function isDuplicateTaskRequest(keyA, keyB) {
+  const a = String(keyA || "");
+  const b = String(keyB || "");
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  if (short.length < 10) return false;
+  if (!long.includes(short)) return false;
+  const extra = long.replace(short, "");
+  return extra.length > 0 && extra.length <= 12 && DUP_FILLER_RE.test(extra);
+}
+
+// ---------- 上下文裁剪 ----------
+// 只挑与当前发言相关的上下文：当前发言人的消息 + 机器人回复 + 最多 maxOther 条其他群友消息作背景。
+export function selectRelevantContext(list, { speaker = "", limit = 10, maxOther = 2, maxUserTs = Infinity, excludeMsgId = "" } = {}) {
+  const items = (Array.isArray(list) ? list : []).filter((m) => {
+    if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
+    if (Number.isFinite(m.ts) && m.ts > maxUserTs) return false;
+    if (m.role === "user" && excludeMsgId && m.msgId === excludeMsgId) return false;
+    return true;
+  });
+  const max = Math.max(0, Number(limit) || 0);
+  if (!max) return [];
+  const sp = String(speaker || "").trim();
+  const picked = [];
+  const others = [];
+  for (const m of items) {
+    if (m.role === "assistant") picked.push(m);
+    else if (!sp || String(m.name || "").trim() === sp) picked.push(m);
+    else others.push(m);
+  }
+  const otherLimit = Math.max(0, Number(maxOther) || 0);
+  if (otherLimit > 0 && others.length) picked.push(...others.slice(-otherLimit));
+  picked.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  return picked.slice(-max);
 }
 
 // ---------- 续聊窗口 ----------

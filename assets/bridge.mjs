@@ -10,11 +10,16 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   analyzeMessage,
+  classifyMessage,
   detectLocalCommand,
+  isDuplicateTaskRequest,
+  isLiteralMentionOther,
   isRealGroupWakeReason,
+  isStatusQuery,
   matchWakeKeyword,
   resolveGroupWakeReason,
-  stripWakeKeywords,
+  selectRelevantContext,
+  taskDedupKey,
 } from "./matching.mjs";
 import {
   DEFAULT_LOCAL_COMMANDS,
@@ -418,6 +423,7 @@ async function resolveGatewayUrl() {
 const PHRASE_DEFAULTS = {
   ack_immediate: ["收到，我这就去处理，弄好了回复你～"],
   ack_queued: ["收到，前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
+  ack_duplicate: ["这条已经在排队/处理中啦，不用重复发哦，弄好我马上回复你～"],
   queue_title: ["📋 当前任务队列"],
   queue_empty: ["现在队列是空的，随时可以派活～"],
   queue_full: ["我手头排队的任务有点多，等前面的处理完再叫我吧～"],
@@ -521,20 +527,16 @@ function refreshRuntimeConfig() {
 
 // ---------- 入站：QQ 事件 -> Orca webhook ----------
 function buildContextText(chatKey, opts = {}) {
-  const { maxUserTs = Infinity, excludeMsgId = "" } = opts;
-  let list = state.contexts[chatKey] || [];
-  list = list.filter((m) => {
-    if (!m) return false;
-    if (m.role === "user") {
-      if (excludeMsgId && m.msgId === excludeMsgId) return false;
-      if (Number.isFinite(m.ts) && m.ts > maxUserTs) return false;
-    }
-    return true;
+  const { maxUserTs = Infinity, excludeMsgId = "", speaker = "" } = opts;
+  const list = selectRelevantContext(state.contexts[chatKey] || [], {
+    speaker,
+    limit: Math.max(0, Number(cfg.maxContextMessages) || 0),
+    maxOther: 2,
+    maxUserTs,
+    excludeMsgId,
   });
-  const limit = Math.max(0, Number(cfg.maxContextMessages) || 0);
-  if (!limit) return "";
+  if (!list.length) return "";
   const text = list
-    .slice(-limit)
     .map((m) => {
       if (m.role === "user") return `${m.name ? `用户(${m.name})` : "用户"}: ${truncate(m.text, 500)}`;
       return `助理: ${truncate(m.text, 500)}`;
@@ -552,77 +554,6 @@ function shouldSkipFollowup(text) {
     .trim()
     .replace(/[。！？!?.,，~～…\s]+$/g, "");
   return !clean || FOLLOWUP_ACK_RE.test(clean);
-}
-// ---------- 消息分类：任务型（进队列+ack） vs 闲聊/简单问答（即时通道） ----------
-const CHAT_ONLY_RE = /^(你好|您好|哈喽|嗨|hi|hello|在吗|在不在|在么|在嘛|早|早上好|上午好|中午好|下午好|晚上好|晚安|谢谢|多谢|感谢|辛苦|辛苦了|哈哈+|嘿嘿+|嘻嘻+|嗯+|哦+|噢+|好的?|好滴|收到|明白|了解|ok|okay|行|可以|没问题|你是谁|你叫什么(名字)?|你(会|能)(帮我)?(做|干)?(点)?(什么|啥)|你好吗|最近怎么样|在干嘛|测试|test)$/i;
-const TASK_WORDS = [
-  "帮我",
-  "帮忙",
-  "请问",
-  "请帮",
-  "查一下",
-  "查查",
-  "查下",
-  "搜索",
-  "搜一下",
-  "写一",
-  "写个",
-  "写段",
-  "写份",
-  "改写",
-  "修改",
-  "翻译",
-  "总结",
-  "归纳",
-  "解释",
-  "分析",
-  "对比",
-  "推荐",
-  "生成",
-  "列出",
-  "计算",
-  "检查",
-  "排查",
-  "整理",
-  "规划",
-  "优化",
-  "调试",
-  "设计",
-  "润色",
-  "提取",
-  "举例",
-  "告诉我",
-  "教我",
-  "介绍一下",
-  "说明一下",
-  "怎么做",
-  "怎么办",
-  "是什么",
-  "为什么",
-  "如何",
-  "能不能",
-  "可不可以",
-  "可以帮",
-  "看一下",
-  "看看",
-  "找一下",
-  "找找",
-  "做个",
-  "画个",
-  "画一",
-  "安排一下",
-  "提醒我",
-];
-function classifyMessage(text) {
-  const clean = stripWakeKeywords(text, runtimeCfg.wakeKeywords || []).trim();
-  const bare = clean.replace(/[\s,，。.!！?？~～、]+$/g, "").trim();
-  if (!bare) return { lane: "chat", reason: "empty" };
-  if (CHAT_ONLY_RE.test(bare)) return { lane: "chat", reason: "chat phrase" };
-  const lower = clean.toLowerCase();
-  const hit = TASK_WORDS.find((w) => lower.includes(w.toLowerCase()));
-  if (hit) return { lane: "task", reason: `task word:${hit}` };
-  if (clean.length > 15) return { lane: "task", reason: "long message" };
-  return { lane: "chat", reason: "short non-task" };
 }
 function applyTemplateVars(template, vars = {}) {
   return String(template ?? "").replace(/\{(\w+)\}/g, (match, key) => {
@@ -760,6 +691,24 @@ async function handleMessage(chatType, d, opts = {}) {
     }
   }
 
+  // 催促/进度类消息：当前会话有进行中或排队任务时本地直接回复进度，不转发 Orca、不入队
+  const hasActiveWork =
+    Boolean(state.activeTasks[chatKey]) ||
+    (Array.isArray(state.queues[chatKey]) && state.queues[chatKey].length > 0);
+  if (hasActiveWork && isStatusQuery(matchText, runtimeCfg.wakeKeywords || [])) {
+    const now = Date.now();
+    state.seen[msgId] = now;
+    if (chatType === "group" && isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
+    pruneState(now);
+    saveState();
+    log("info", `收到 QQ ${chatType} 状态查询（唤醒=${wakeReason}），直接回复任务进度：msg_id=${msgId}`);
+    await sendCommandReply(chatType, target, msgId, await formatTaskProgress(chatKey), {
+      mentionOpenid: userOpenid,
+      userName: userName || "",
+    });
+    return;
+  }
+
   const norm = {
     msgId,
     chatType,
@@ -773,8 +722,10 @@ async function handleMessage(chatType, d, opts = {}) {
     content,
     timestamp: d?.timestamp ? String(d.timestamp) : new Date().toISOString(),
   };
-  const classification = classifyMessage(matchText);
+  const wakeKeywords = runtimeCfg.wakeKeywords || [];
+  const classification = classifyMessage(matchText, { wakeKeywords, wakeReason });
   if (classification.lane === "task") {
+    norm.dedupKey = taskDedupKey(matchText, wakeKeywords);
     await enqueueTask(norm, classification);
   } else {
     await dispatchImmediate(norm, classification);
@@ -802,12 +753,13 @@ function buildPayload(norm, lane, contextText) {
 
 async function dispatchImmediate(norm, classification) {
   const now = Date.now();
-  const contextText = buildContextText(norm.chatKey);
+  const contextText = buildContextText(norm.chatKey, { speaker: norm.userName || "" });
   state.pending[norm.msgId] = {
     chat_type: norm.chatType,
     target: norm.target,
     chat_key: norm.chatKey,
     next_seq: 1,
+    wake_reason: norm.wakeReason || "",
     user_openid: norm.userOpenid || "",
     user_name: norm.userName || "",
     created_at: now,
@@ -1278,6 +1230,28 @@ async function enqueueTask(norm, classification) {
   const chatKey = norm.chatKey;
   const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
   const active = state.activeTasks[chatKey];
+  // 同一用户重复发送相同/近似请求：不重复占用队列，回复一条提醒即可
+  if (norm.dedupKey) {
+    const existing = [active?.task, ...waiting].filter(Boolean);
+    const dup = existing.find(
+      (t) => t.userOpenid === norm.userOpenid && isDuplicateTaskRequest(t.dedupKey, norm.dedupKey),
+    );
+    if (dup) {
+      state.seen[norm.msgId] = now;
+      pruneState(now);
+      saveState();
+      log("info", `忽略重复任务：msg_id=${norm.msgId}（与 msg_id=${dup.msgId} 重复）`);
+      try {
+        await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, pickPhrase("ack_duplicate", { user: norm.userName || "朋友" }), {
+          mentionOpenid: norm.userOpenid,
+          userName: norm.userName || "",
+        });
+      } catch (e) {
+        log("error", `发送重复任务提示失败：msg_id=${norm.msgId}：${e.message}`);
+      }
+      return;
+    }
+  }
   const maxQueue = Math.max(1, Number(cfg.maxQueueLength) || 20);
   if (waiting.length >= maxQueue) {
     log("warn", `任务队列已满（${waiting.length}/${maxQueue}），拒绝：msg_id=${norm.msgId} chat_key=${chatKey}`);
@@ -1306,6 +1280,7 @@ async function enqueueTask(norm, classification) {
     wakeReason: norm.wakeReason,
     eventType: norm.eventType,
     content: norm.content,
+    dedupKey: norm.dedupKey || "",
     timestamp: norm.timestamp,
     enqueuedAt: now,
     ackSent: false,
@@ -1316,6 +1291,7 @@ async function enqueueTask(norm, classification) {
     target: norm.target,
     chat_key: chatKey,
     next_seq: 2, // 回执占用 msg_seq=1
+    wake_reason: norm.wakeReason || "",
     user_openid: norm.userOpenid || "",
     user_name: norm.userName || "",
     created_at: now,
@@ -1416,7 +1392,11 @@ async function dispatchNext(chatKey) {
   const task = waiting.shift();
   if (waiting.length) state.queues[chatKey] = waiting;
   else delete state.queues[chatKey];
-  const contextText = buildContextText(chatKey, { maxUserTs: task.enqueuedAt, excludeMsgId: task.msgId });
+  const contextText = buildContextText(chatKey, {
+    maxUserTs: task.enqueuedAt,
+    excludeMsgId: task.msgId,
+    speaker: task.userName || "",
+  });
   const norm = {
     msgId: task.msgId,
     chatType: task.chatType,
@@ -1599,10 +1579,16 @@ async function handleGroupFullMessage(d) {
   }
   const windowMs = Math.max(0, Number(runtimeCfg.wakeWindowMinutes) || 0) * 60 * 1000;
   const lastActive = Number(state.groupWindows[groupOpenid]) || 0;
+  const mentionedOther =
+    analysis.mentionedOther ||
+    isLiteralMentionOther(analysis.matchText, {
+      selfNames: botUsername ? [botUsername] : [],
+      wakeKeywords: runtimeCfg.wakeKeywords || [],
+    });
   const wakeReason = resolveGroupWakeReason({
     selfMentioned,
     keywordMatched: keyword,
-    mentionedOther: analysis.mentionedOther,
+    mentionedOther,
     lastWakeAt: lastActive,
     now,
     windowMs,
@@ -1758,6 +1744,7 @@ async function handleReply(body) {
       target,
       chat_key: chatKey,
       next_seq: seq,
+      wake_reason: "",
       user_openid: body.user_openid || "",
       user_name: body.user_name || "",
       created_at: now,
@@ -1815,11 +1802,14 @@ async function handleReply(body) {
     }
   }
 
-  // 记录助理回复到会话上下文；群聊刷新续聊窗口
+  // 记录助理回复到会话上下文；只有回复的是真实唤醒消息（mention/keyword）才刷新续聊窗口，
+  // 回复 followup 消息不再续期，避免闲聊→回复→再闲聊无限续聊。
   const ctxList = state.contexts[chatKey] || [];
   ctxList.push({ role: "assistant", text: truncate(text.trim(), 1000), ts: Date.now() });
   state.contexts[chatKey] = ctxList.slice(-40);
-  if (chatType === "group") state.groupWindows[target] = Date.now();
+  if (chatType === "group" && isRealGroupWakeReason(pending.wake_reason)) {
+    state.groupWindows[target] = Date.now();
+  }
   const activeTask = state.activeTasks[chatKey];
   if (activeTask?.task?.msgId === msgId) activeTask.task.replied = true;
   const queuedTask = (state.queues[chatKey] || []).find((t) => t && t.msgId === msgId);

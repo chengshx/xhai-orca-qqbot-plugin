@@ -1056,6 +1056,7 @@ async function init() {
     const res = await req("xhai.bridge.start", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已启动", "ok");
+    else showToast(res.error || "启动失败，请查看日志", "error");
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
@@ -1063,6 +1064,7 @@ async function init() {
     const res = await req("xhai.bridge.stop", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已停止", "info");
+    else showToast(res.error || "停止失败，请查看日志", "error");
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
@@ -1070,6 +1072,7 @@ async function init() {
     const res = await req("xhai.bridge.restart", {});
     applyStatus(res);
     if (res.ok) showToast("连接器已重启", "ok");
+    else showToast(res.error || "重启失败，请查看日志", "error");
     await refreshLogs();
     if (activeTab === "queue") void refreshTasks({ quiet: true });
   });
