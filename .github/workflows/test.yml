@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax check
+        run: |
+          node --check assets/bridge.mjs
+          node --check assets/matching.mjs
+          node --check assets/reply.mjs
+          node --check assets/runtime-config.mjs
+          node --check src/worker.mjs
+          node --check src/panel.js
+      - name: Unit tests and replay fixtures
+        run: node --test test/*.test.mjs
