@@ -2021,6 +2021,14 @@ async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
   recordBotRef(chatType, target, data);
   return data;
 }
+function logOutboundText(kind, chatType, target, msgId, seq, msgType, content, extra = "") {
+  const mode = msgType === 2 ? "Markdown" : "纯文本";
+  const anchor = msgId ? ` msg_id=${msgId} msg_seq=${seq}` : "";
+  log(
+    "info",
+    `发送文本消息：方式=${kind} chat=${chatType} target=${target}${anchor} 最终msg_type=${msgType}（${mode}）长度=${content.length}${extra ? ` ${extra}` : ""}`,
+  );
+}
 async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   const mentionOpenid =
     chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
@@ -2036,6 +2044,7 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
     if (keyboard) body.keyboard = keyboard;
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), body);
     recordBotRef(chatType, target, data);
+    logOutboundText("被动", chatType, target, msgId, seq, 2, markdownContent, keyboard ? "keyboard=1" : "");
     return data;
   } catch (e) {
     if (keyboard) {
@@ -2045,13 +2054,15 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
     }
     log("warn", `Markdown 消息发送失败，改用纯文本：${e.message}`);
     const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
+    const plainContent = prefix + content;
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
       msg_type: 0,
-      content: prefix + content,
+      content: plainContent,
       msg_id: msgId,
       msg_seq: seq,
     });
     recordBotRef(chatType, target, data);
+    logOutboundText("被动（降级纯文本）", chatType, target, msgId, seq, 0, plainContent);
     return data;
   }
 }
@@ -2067,6 +2078,7 @@ async function sendQQActive(chatType, target, content, opts = {}) {
     if (keyboard) body.keyboard = keyboard;
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), body);
     recordBotRef(chatType, target, data);
+    logOutboundText("主动", chatType, target, "", "", 2, markdownContent, keyboard ? "keyboard=1" : "");
     return data;
   } catch (e) {
     if (keyboard) {
@@ -2075,8 +2087,10 @@ async function sendQQActive(chatType, target, content, opts = {}) {
     }
     log("warn", `Markdown 主动消息发送失败，改用纯文本：${e.message}`);
     const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
-    const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
+    const plainContent = prefix + content;
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: plainContent });
     recordBotRef(chatType, target, data);
+    logOutboundText("主动（降级纯文本）", chatType, target, "", "", 0, plainContent);
     return data;
   }
 }
