@@ -2304,3 +2304,28 @@ label.check input[type="checkbox"]:focus-visible {
   min-width: 0;
   width: 100%;
 }
+
+/* 决策记录中的成员 openid */
+.decision-openid {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.decision-openid-label {
+  color: var(--orca-muted-foreground);
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+.decision-openid-value {
+  background: var(--orca-muted);
+  border-radius: 4px;
+  cursor: pointer;
+  flex: 1 1 auto;
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 2px 5px;
+  user-select: all;
+}

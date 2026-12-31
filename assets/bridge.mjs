@@ -2018,20 +2018,32 @@ function recordBotRef(chatType, target, data) {
   saveState();
 }
 
+function isQQDuplicateMsgSeqError(err) {
+  const msg = String(err?.message || err || "");
+  return /40054005|消息被去重|duplicate.*msg.?seq/i.test(msg);
+}
 async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
-  const data = await qqApi(
-    "POST",
-    qqMessageApiPath(chatType, target),
-    {
-      msg_type: 7,
-      media: { file_info: fileInfo },
-      msg_id: msgId,
-      msg_seq: seq,
-    },
-    { timeoutMs: 120000 },
-  );
-  recordBotRef(chatType, target, data);
-  return data;
+  try {
+    const data = await qqApi(
+      "POST",
+      qqMessageApiPath(chatType, target),
+      {
+        msg_type: 7,
+        media: { file_info: fileInfo },
+        msg_id: msgId,
+        msg_seq: seq,
+      },
+      { timeoutMs: 120000 },
+    );
+    recordBotRef(chatType, target, data);
+    return data;
+  } catch (e) {
+    if (isQQDuplicateMsgSeqError(e)) {
+      log("warn", `QQ 被动媒体回复命中 msg_id+msg_seq 去重（可能已发送过），跳过重复发送：msg_id=${msgId} msg_seq=${seq}`);
+      return { id: "", duplicate: true };
+    }
+    throw e;
+  }
 }
 // ---------- 群成员昵称映射 / 群聊回复称呼 ----------
 let groupNicknameCache = { raw: null, map: new Map() };
@@ -2094,6 +2106,15 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
     logOutboundText("被动", chatType, target, msgId, seq, 2, markdownContent, keyboard ? "keyboard=1" : "");
     return data;
   } catch (e) {
+    if (isQQDuplicateMsgSeqError(e)) {
+      // 同一 msg_id+msg_seq 已被 QQ 判定重复：说明这条回复很可能已经发送成功（例如写状态前进程重启/Orca 重试），
+      // 此时再降级纯文本或主动消息会产生重复回复，直接视为已发送。
+      log(
+        "warn",
+        `QQ 被动回复命中 msg_id+msg_seq 去重（可能已发送过），跳过重复发送：msg_id=${msgId} msg_seq=${seq}`,
+      );
+      return { id: "", duplicate: true };
+    }
     if (keyboard) {
       // 带按钮的消息不能降级为纯文本，否则按钮会静默丢失（确认流程 fail-closed）
       log("error", `带内联按钮的 Markdown 消息发送失败：${e.message}`);
@@ -2102,15 +2123,26 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
     log("warn", `Markdown 消息发送失败，改用纯文本：${e.message}`);
     const plainPrefix = buildReplyPrefix(chatType, opts, { plain: true });
     const plainContent = plainPrefix + content;
-    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
-      msg_type: 0,
-      content: plainContent,
-      msg_id: msgId,
-      msg_seq: seq,
-    });
-    recordBotRef(chatType, target, data);
-    logOutboundText("被动（降级纯文本）", chatType, target, msgId, seq, 0, plainContent);
-    return data;
+    try {
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+        msg_type: 0,
+        content: plainContent,
+        msg_id: msgId,
+        msg_seq: seq,
+      });
+      recordBotRef(chatType, target, data);
+      logOutboundText("被动（降级纯文本）", chatType, target, msgId, seq, 0, plainContent);
+      return data;
+    } catch (plainErr) {
+      if (isQQDuplicateMsgSeqError(plainErr)) {
+        log(
+          "warn",
+          `QQ 被动纯文本回复命中 msg_id+msg_seq 去重（可能已发送过），跳过重复发送：msg_id=${msgId} msg_seq=${seq}`,
+        );
+        return { id: "", duplicate: true };
+      }
+      throw plainErr;
+    }
   }
 }
 async function sendQQActive(chatType, target, content, opts = {}) {
@@ -2128,6 +2160,10 @@ async function sendQQActive(chatType, target, content, opts = {}) {
     logOutboundText("主动", chatType, target, "", "", 2, markdownContent, keyboard ? "keyboard=1" : "");
     return data;
   } catch (e) {
+    if (isQQDuplicateMsgSeqError(e)) {
+      log("warn", `QQ 主动回复命中去重（可能已发送过），跳过重复发送：chat=${chatType} target=${target}`);
+      return { id: "", duplicate: true };
+    }
     if (keyboard) {
       log("error", `带内联按钮的 Markdown 主动消息发送失败：${e.message}`);
       throw e;
@@ -2135,10 +2171,18 @@ async function sendQQActive(chatType, target, content, opts = {}) {
     log("warn", `Markdown 主动消息发送失败，改用纯文本：${e.message}`);
     const plainPrefix = buildReplyPrefix(chatType, opts, { plain: true });
     const plainContent = plainPrefix + content;
-    const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: plainContent });
-    recordBotRef(chatType, target, data);
-    logOutboundText("主动（降级纯文本）", chatType, target, "", "", 0, plainContent);
-    return data;
+    try {
+      const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: plainContent });
+      recordBotRef(chatType, target, data);
+      logOutboundText("主动（降级纯文本）", chatType, target, "", "", 0, plainContent);
+      return data;
+    } catch (plainErr) {
+      if (isQQDuplicateMsgSeqError(plainErr)) {
+        log("warn", `QQ 主动纯文本回复命中去重（可能已发送过），跳过重复发送：chat=${chatType} target=${target}`);
+        return { id: "", duplicate: true };
+      }
+      throw plainErr;
+    }
   }
 }
 async function sendQQMediaActive(chatType, target, fileInfo) {

@@ -1162,6 +1162,7 @@ function filterDecisionItems(items) {
         d.keywordMatched,
         d.msgId,
         d.chatKey,
+        d.userOpenid,
         d.userRole,
         d.wakeReason,
         d.quoted,
@@ -1173,6 +1174,22 @@ function filterDecisionItems(items) {
     }
     return true;
   });
+}
+
+async function copyDecisionOpenid(openid) {
+  const text = String(openid || "").trim();
+  if (!text) return;
+  let copied = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    }
+  } catch {
+    copied = false;
+  }
+  if (!copied) copied = copyTextFallback(text);
+  showToast(copied ? "已复制 openid，可粘贴到群成员昵称映射" : `openid：${text}`, copied ? "ok" : "info");
 }
 
 function renderDecisionRow(d) {
@@ -1189,6 +1206,24 @@ function renderDecisionRow(d) {
   const content = el("div", "blocked-content", d.content || "（无文本内容）");
   content.title = d.content || "";
   row.append(content);
+
+  const userOpenid = String(d.userOpenid || "").trim();
+  if (userOpenid) {
+    const openidRow = el("div", "decision-openid");
+    openidRow.append(el("span", "decision-openid-label", "openid"));
+    const openidEl = el("code", "decision-openid-value", userOpenid);
+    openidEl.title = "点击复制 openid";
+    openidEl.addEventListener("click", () => void copyDecisionOpenid(userOpenid));
+    const copyBtn = el("button", "btn ghost sm", "复制");
+    copyBtn.type = "button";
+    copyBtn.title = "复制 openid";
+    copyBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void copyDecisionOpenid(userOpenid);
+    });
+    openidRow.append(openidEl, copyBtn);
+    row.append(openidRow);
+  }
 
   const parts = [];
   if (d.wakeReason) parts.push(`唤醒=${d.wakeReason}`);
