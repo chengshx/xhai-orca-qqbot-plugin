@@ -23,6 +23,9 @@ const CONFIG_INPUT_IDS = [
   "ownerTitle",
   "groupOverrides",
   "groupMemoryPolicy",
+  "commandAccessMode",
+  "commandOpenids",
+  "messageHandlingMode",
   "groupRateLimitPerMinute",
   "groupQuietHours",
   "groupPrompt",
@@ -47,6 +50,7 @@ const ADVANCED_DEFAULTS = {
   groupOverrides: "",
   groupMemoryPolicy: "admin",
   commandAccessMode: "open",
+  commandOpenids: "",
   messageHandlingMode: "queue",
   groupRateLimitPerMinute: 10,
   groupQuietHours: "",
@@ -389,7 +393,7 @@ async function runBindAction(name, toastText = "") {
 }
 
 const syncedWhitelistFields = {};
-const WHITELIST_SYNC_IDS = ["allowedC2C", "allowedGroups", "c2cAccessMode", "groupAccessMode"];
+const WHITELIST_SYNC_IDS = ["allowedC2C", "allowedGroups", "commandOpenids", "c2cAccessMode", "groupAccessMode"];
 
 function syncWhitelistFromStatus(cfg) {
   if (!cfg || typeof cfg !== "object") return;
@@ -852,7 +856,7 @@ function renderBlockedRow(chat) {
   foot.append(idEl);
   const btn = el("button", "btn primary sm", "加入白名单");
   btn.addEventListener("click", () => {
-    void withBusy(() => addToWhitelist(chatKey));
+    void withBusy(() => addToWhitelist(chatKey, chat.userName || ""));
   });
   foot.append(btn);
   row.append(foot);
@@ -963,8 +967,8 @@ function renderDecisions(res) {
   for (const item of items) list.append(renderDecisionRow(item));
 }
 
-async function addToWhitelist(chatKey) {
-  const res = await req("xhai.whitelist.add", { chatKey });
+async function addToWhitelist(chatKey, userName = "") {
+  const res = await req("xhai.whitelist.add", { chatKey, userName });
   if (!res.ok) {
     showToast(res.error || "加入白名单失败", "error");
     await refreshBlocked({ quiet: true });
@@ -1390,6 +1394,29 @@ async function init() {
   });
   wire("saveBasicsBtn", () => saveConfig());
   wire("saveWhitelistBtn", () => saveConfig());
+  wire("exportWhitelistBtn", async () => {
+    const res = await req("xhai.whitelist.export", {});
+    if (!res.ok) {
+      showToast(res.error || "导出白名单失败", "error");
+      return;
+    }
+    if (!res.count) {
+      showToast("白名单为空，没有可导出的内容", "info");
+      return;
+    }
+    const csv = res.csv || "";
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(csv);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) copied = copyTextFallback(csv);
+    showToast(copied ? `已复制白名单 CSV（${res.count} 条）` : "复制失败，请重试", copied ? "ok" : "error");
+  });
   wire("saveAdvancedBtn", () => saveConfig());
   wire("startQrBindBtn", async () => {
     await runBindAction("xhai.bind.start");

@@ -49,6 +49,7 @@ import {
   defaultApprovalOptions,
   formatAskText,
   normalizeAskOptions,
+  parseAskTextAnswer,
   parseInteractionEvent,
   parseOpenidList,
   validateAskClick,
@@ -663,10 +664,15 @@ let runtimeCfg = {
   ...createInitialRuntimeConfig(),
   c2cAccessMode: ["allowlist", "open", "disabled"].includes(String(cfg.c2cAccessMode || "").trim()) ? cfg.c2cAccessMode : "allowlist",
   groupAccessMode: ["allowlist", "open", "disabled"].includes(String(cfg.groupAccessMode || "").trim()) ? cfg.groupAccessMode : "allowlist",
-  commandAccessMode: ["open", "admin", "disabled"].includes(String(cfg.commandAccessMode || "").trim()) ? cfg.commandAccessMode : "open",
-  messageHandlingMode: ["queue", "interrupt"].includes(String(cfg.messageHandlingMode || "").trim()) ? cfg.messageHandlingMode : "queue",
+  commandAccessMode: ["open", "admin", "allowlist", "disabled"].includes(String(cfg.commandAccessMode || "").trim())
+    ? cfg.commandAccessMode
+    : "open",
+  messageHandlingMode: ["queue", "interrupt"].includes(String(cfg.messageHandlingMode || "").trim())
+    ? cfg.messageHandlingMode
+    : "queue",
   allowedC2C: parseIdList(cfg.allowedC2C),
   allowedGroups: parseIdList(cfg.allowedGroups),
+  commandOpenids: parseIdList(cfg.commandOpenids),
   accessFromPrompt: false,
 };
 let runtimeCfgSignature = "";
@@ -784,6 +790,7 @@ function refreshRuntimeConfig() {
             messageHandlingMode: runtimeCfg.messageHandlingMode,
             allowedC2C: runtimeCfg.allowedC2C,
             allowedGroups: runtimeCfg.allowedGroups,
+            commandOpenids: runtimeCfg.commandOpenids,
           });
           const allowedChatKeys = parseAllowedChatKeys(automation);
           const nextCfg = promptCfg
@@ -1045,11 +1052,12 @@ async function tryHandlePairingCode(info) {
   const code = extractPairingCode(info.rawText);
   if (!code) return false;
   const challenges = loadPairingChallenges();
-  if (!challenges.some((c) => c.code === code)) return false;
+  const challenge = challenges.find((c) => c.code === code);
+  if (!challenge) return false;
   if (state.seen[info.msgId]) return true;
   const policy = getAccessPolicy(info.chatKey);
-  const purpose = info.chatType === "c2c" ? "allow-c2c" : "allow-group";
-  const claimOpenid = info.chatType === "group" ? info.target : info.userOpenid;
+  const purpose = challenge.purpose;
+  const claimOpenid = purpose === "allow-group" ? info.target : info.userOpenid;
   const now = Date.now();
   let reply = "";
   let outcome = "pairing_claim";
@@ -1057,7 +1065,11 @@ async function tryHandlePairingCode(info) {
     reply = pickPhrase("pairing_disabled");
     outcome = "pairing_disabled";
   } else {
-    const validation = validatePairClaim({ challenges }, { code, purpose, openid: claimOpenid, now });
+    const sceneExpected = purpose === "allow-c2c" ? "c2c" : purpose === "allow-group" ? "group" : "";
+    const validation =
+      sceneExpected && info.chatType !== sceneExpected
+        ? { ok: false, reason: "wrong-scene", challenge }
+        : validatePairClaim({ challenges }, { code, purpose, openid: claimOpenid, now });
     if (!validation.ok) {
       if (validation.reason === "wrong-scene") {
         reply = pickPhrase("pairing_wrong_scene");
@@ -1072,7 +1084,8 @@ async function tryHandlePairingCode(info) {
         return false;
       }
     } else {
-      const kind = purpose === "allow-group" ? "群白名单" : "私聊白名单";
+      const kind =
+        purpose === "allow-group" ? "群白名单" : purpose === "command" ? "固定指令白名单" : "私聊白名单";
       const scene = purpose === "allow-group" ? "本群" : info.userName || "你";
       const claim = {
         code,
@@ -1119,10 +1132,61 @@ async function tryHandlePairingCode(info) {
   return true;
 }
 
+async function tryAnswerPendingAsk(info) {
+  const nonce = pendingAskByChat.get(info.chatKey);
+  if (!nonce) return false;
+  const pending = pendingAsks.get(nonce);
+  if (!pending || pending.settled || pending.mode !== "question") return false;
+  const rawText = String(info.rawText || "").trim();
+  if (!rawText) return false;
+  const answerer = String(info.userOpenid || "").trim();
+  if (!answerer) return false;
+  const requester = String(pending.requesterOpenid || "").trim();
+  const admins = parseOpenidList(cfg.adminOpenids);
+  if (answerer !== requester && !admins.includes(answerer)) return false;
+  if (state.seen[info.msgId]) return true;
+  const parsed = parseAskTextAnswer(pending.options, rawText, { multiSelect: Boolean(pending.multiSelect) });
+  if (!parsed) return false;
+  const result = buildAskTextResult(pending, parsed, answerer);
+  finishAskPending(pending, result);
+  const seenAt = Date.now();
+  state.seen[info.msgId] = seenAt;
+  appendContext(info.chatKey, {
+    role: "user",
+    text: truncate(rawText, 1000),
+    name: info.userName || undefined,
+    msgId: info.msgId,
+    ts: seenAt,
+  });
+  pruneState(seenAt);
+  saveState();
+  log(
+    "info",
+    `收到文本作答：nonce=${pending.nonce} chat_key=${pending.chatKey} selected=${result.selected_labels.join("、") || "custom"}${result.custom ? "（自定义文本）" : ""}`,
+  );
+  pushDecision({
+    ...(info.decisionBase || {}),
+    msgId: info.msgId,
+    chatType: info.chatType,
+    chatKey: info.chatKey,
+    userName: info.userName,
+    userOpenid: info.userOpenid,
+    content: truncate(`[问答作答] ${rawText}`, 140),
+    eventType: info.eventType || "TEXT_ANSWER",
+    outcome: "question_answered",
+    reason: `文本作答：${result.selected_labels.join("、") || "自定义文本"}`,
+  });
+  return true;
+}
+
 // ---------- 入站：QQ 事件 -> Orca webhook ----------
-function commandAccessAllowed(userRole) {
+function commandAccessAllowed(userRole, userOpenid = "") {
   const mode = runtimeCfg.commandAccessMode || "open";
   if (mode === "disabled") return false;
+  if (mode === "allowlist") {
+    const list = Array.isArray(runtimeCfg.commandOpenids) ? runtimeCfg.commandOpenids : [];
+    return Boolean(userOpenid && list.includes(String(userOpenid)));
+  }
   if (mode === "admin") return userRole === "master" || userRole === "owner" || userRole === "admin";
   return true;
 }
@@ -1295,6 +1359,21 @@ async function handleMessage(chatType, d, opts = {}) {
   ) {
     return;
   }
+  if (
+    await tryAnswerPendingAsk({
+      chatType,
+      target,
+      chatKey,
+      userOpenid,
+      userName,
+      msgId,
+      rawText: rawUserText || analysis.matchText,
+      eventType,
+      decisionBase,
+    })
+  ) {
+    return;
+  }
   if (!isChatAllowed(chatKey)) {
     const accessMode = getAccessPolicy(chatKey).mode;
     if (accessMode === "disabled") {
@@ -1344,7 +1423,7 @@ async function handleMessage(chatType, d, opts = {}) {
     if (localCmd) {
       const now = Date.now();
       state.seen[msgId] = now;
-      if (!commandAccessAllowed(userRole)) {
+      if (!commandAccessAllowed(userRole, userOpenid)) {
         pruneState(now);
         saveState();
         pushDecision({
@@ -2338,6 +2417,7 @@ async function handleLocalCommand(match, info) {
         `唤醒词：${keywords.length ? keywords.join("、") : "无"}`,
         `续聊窗口：${winMinutes} 分钟`,
         `访问模式：私聊 ${runtimeCfg.c2cAccessMode} / 群 ${runtimeCfg.groupAccessMode}`,
+        `固定指令权限：${runtimeCfg.commandAccessMode}${runtimeCfg.commandAccessMode === "allowlist" ? `（${(runtimeCfg.commandOpenids || []).length} 人）` : ""}`,
         `消息处理：${runtimeCfg.messageHandlingMode === "interrupt" ? "插话（打断当前任务）" : "排队"}`,
         `QQ 网关：${wsConnected ? "已连接" : "未连接"}`,
       ].join("\n"),
@@ -2969,6 +3049,29 @@ async function handleGroupFullMessage(d) {
   ) {
     return;
   }
+  if (
+    await tryAnswerPendingAsk({
+      chatType: "group",
+      target: groupOpenid,
+      chatKey,
+      userOpenid,
+      userName,
+      msgId,
+      rawText: preAnalysis.matchText || content,
+      eventType: "GROUP_MESSAGE_CREATE",
+      decisionBase: {
+        msgId,
+        chatType: "group",
+        chatKey,
+        userName,
+        userOpenid,
+        content: content || "(空消息)",
+        eventType: "GROUP_MESSAGE_CREATE",
+      },
+    })
+  ) {
+    return;
+  }
   if (!isChatAllowed(chatKey)) {
     const accessMode = getAccessPolicy(chatKey).mode;
     if (accessMode === "disabled") {
@@ -3101,7 +3204,7 @@ async function handleGroupFullMessage(d) {
     );
     if (localCmd) {
       state.seen[msgId] = now;
-      if (!commandAccessAllowed(userRole)) {
+      if (!commandAccessAllowed(userRole, userOpenid)) {
         pruneState(now);
         saveState();
         pushDecision({
@@ -3521,7 +3624,18 @@ const pendingAsks = new Map(); // nonce -> pending
 const pendingAskByChat = new Map(); // chatKey -> nonce（同会话同时只保留一个待确认请求）
 
 function buildAskTerminalResult(mode, decision, reason = "") {
-  const out = { ok: true, mode, decision, value: "", label: "", index: -1, clicked_by: "" };
+  const out = {
+    ok: true,
+    mode,
+    decision,
+    value: "",
+    label: "",
+    index: -1,
+    clicked_by: "",
+    selected_values: [],
+    selected_labels: [],
+    custom: "",
+  };
   if (mode === "approval") out.approved = false;
   if (reason) out.reason = reason;
   return out;
@@ -3536,9 +3650,45 @@ function buildAskClickResult(pending, check) {
     label: option.label,
     index: check.index,
     clicked_by: check.clickerOpenid,
+    selected_values: [option.value],
+    selected_labels: [option.label],
+    custom: "",
   };
   if (pending.mode === "approval") out.approved = option.value === "allow";
   return out;
+}
+function buildAskTextResult(pending, parsed, answererOpenid) {
+  const values = parsed.selected_values || [];
+  const labels = parsed.selected_labels || [];
+  const custom = parsed.custom || "";
+  let decision = "custom";
+  let value = custom;
+  let label = custom;
+  let index = -1;
+  if (values.length === 1) {
+    decision = values[0];
+    value = values[0];
+    label = labels[0] || values[0];
+    index = parsed.indices[0];
+  } else if (values.length > 1) {
+    decision = values.join(",");
+    value = values.join(",");
+    label = labels.join("、");
+  }
+  return {
+    ok: true,
+    mode: "question",
+    decision,
+    value,
+    label,
+    index,
+    clicked_by: answererOpenid,
+    selected_values: values,
+    selected_labels: labels,
+    custom,
+    multi_select: Boolean(pending.multiSelect),
+    answered_by_text: true,
+  };
 }
 function finishAskPending(pending, result) {
   if (!pending || pending.settled) return;
@@ -3575,8 +3725,13 @@ async function sendAskMessage(pending) {
     question: pending.question,
     options: pending.options,
     timeoutMs: pending.timeoutMs,
+    multiSelect: Boolean(pending.multiSelect),
+    hasButtons: pending.mode !== "question" || (!pending.multiSelect && pending.options.length > 0),
   });
-  const keyboard = buildAskKeyboard(pending.nonce, pending.options, pending.mode);
+  const keyboard =
+    pending.mode === "question" && (pending.multiSelect || pending.options.length === 0)
+      ? null
+      : buildAskKeyboard(pending.nonce, pending.options, pending.mode);
   const pendingReply = state.pending[pending.msgId];
   if (pendingReply && Date.now() <= (pendingReply.expires_at || 0)) {
     const seq = Number(pendingReply.next_seq) || 1;
@@ -3646,6 +3801,7 @@ async function handleAsk(body, mode, signal) {
   let detail = "";
   let question = "";
   let options = [];
+  let multiSelect = false;
   if (mode === "approval") {
     detail = String(body?.detail ?? body?.text ?? "").trim();
     if (!detail) throw httpError(400, "缺少确认内容 detail");
@@ -3656,9 +3812,21 @@ async function handleAsk(body, mode, signal) {
     if (!question) throw httpError(400, "缺少问题内容 question");
     title = truncate(String(body?.title || "").trim(), 60);
     detail = String(body?.detail || "").trim();
-    const normalized = normalizeAskOptions(body?.options);
-    if (!normalized.ok) throw httpError(400, normalized.error);
-    options = normalized.options;
+    multiSelect = body?.multi_select === true || body?.multiSelect === true || body?.multi_select === "true";
+    if (body?.options !== undefined && !Array.isArray(body.options)) {
+      throw httpError(400, "options 必须是数组");
+    }
+    const rawOptions = Array.isArray(body?.options) ? body.options : [];
+    if (multiSelect && rawOptions.length === 0) {
+      throw httpError(400, "多选提问至少需要 1 个选项");
+    }
+    if (rawOptions.length === 0) {
+      options = [];
+    } else {
+      const normalized = normalizeAskOptions(rawOptions);
+      if (!normalized.ok) throw httpError(400, normalized.error);
+      options = normalized.options;
+    }
   }
 
   // 同会话旧的待确认请求直接取消（旧卡片的 nonce 随之失效，点击会被忽略）
@@ -3685,6 +3853,7 @@ async function handleAsk(body, mode, signal) {
     detail,
     question,
     options,
+    multiSelect,
     timeoutMs,
     createdAt: now,
     expiresAt: now + timeoutMs,

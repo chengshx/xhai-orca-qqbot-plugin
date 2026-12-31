@@ -37,9 +37,10 @@ export function defaultApprovalOptions() {
   ];
 }
 
-/** 规范化可选按钮：1..6 个，每个含 label/value，style 仅 0/1 */
-export function normalizeAskOptions(rawOptions) {
+/** 规范化可选按钮：1..6 个，每个含 label/value，style 仅 0/1；allowEmpty 用于自由文本提问 */
+export function normalizeAskOptions(rawOptions, { allowEmpty = false } = {}) {
   if (!Array.isArray(rawOptions)) return { ok: false, error: "options 必须是数组" };
+  if (rawOptions.length === 0 && allowEmpty) return { ok: true, options: [] };
   if (rawOptions.length < 1) return { ok: false, error: "至少需要 1 个选项" };
   if (rawOptions.length > ASK_MAX_OPTIONS) return { ok: false, error: `最多支持 ${ASK_MAX_OPTIONS} 个选项` };
   const out = [];
@@ -94,7 +95,16 @@ export function buildAskKeyboard(nonce, options, mode = "approval") {
 }
 
 /** 渲染确认/提问文本；detail/question 截断避免超长 Markdown 被平台拒绝 */
-export function formatAskText({ mode = "approval", title = "", detail = "", question = "", options = [], timeoutMs = 300000 } = {}) {
+export function formatAskText({
+  mode = "approval",
+  title = "",
+  detail = "",
+  question = "",
+  options = [],
+  timeoutMs = 300000,
+  multiSelect = false,
+  hasButtons = true,
+} = {}) {
   const minutes = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 60000));
   if (mode === "approval") {
     const lines = [`🔐 **${String(title || "操作确认").trim() || "操作确认"}**`];
@@ -113,13 +123,80 @@ export function formatAskText({ mode = "approval", title = "", detail = "", ques
   const prompt = String(question || "").trim();
   if (heading) lines.push(`**${heading}**`);
   if (body) lines.push(body.slice(0, 1500));
-  if (prompt) lines.push(prompt.slice(0, 1500));
+  if (prompt) lines.push(`${prompt.slice(0, 1500)}${multiSelect ? "（可多选）" : ""}`);
   options.forEach((option, index) => {
     lines.push(`${index + 1}. ${option.label}`);
   });
   lines.push("");
-  lines.push(`> 👇 请点击下方按钮选择（${minutes} 分钟内有效）`);
+  if (!options.length) {
+    lines.push(`> 💬 请直接回复你的答案（${minutes} 分钟内有效）`);
+  } else if (multiSelect) {
+    lines.push(`> 💡 回复多个编号即可多选（如 1,3），也可以直接输入你的想法（${minutes} 分钟内有效）`);
+  } else if (hasButtons) {
+    lines.push(`> 👇 点击下方按钮选择，或回复编号/直接输入你的想法（${minutes} 分钟内有效）`);
+  } else {
+    lines.push(`> 💡 回复编号选择，或直接输入你的想法（${minutes} 分钟内有效）`);
+  }
   return lines.join("\n");
+}
+
+/**
+ * 把用户对单选/多选/自由文本提问的文本回复解析为答案（对齐 dsh answer-parser 语义）。
+ * - 纯数字/分隔符：按编号选择（多选可多个，单选取第一个）
+ * - 与选项 label/value 完全一致（忽略大小写）：选中该选项
+ * - 多选时支持用逗号/顿号/分号分隔多个 label/value
+ * - 其余非空文本作为自由文本答案 custom 返回
+ */
+export function parseAskTextAnswer(options, text, { multiSelect = false } = {}) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  const opts = Array.isArray(options) ? options : [];
+  const makeResult = (indices, custom = "") => {
+    const unique = [...new Set(indices)].filter((i) => i >= 0 && i < opts.length);
+    return {
+      indices: unique,
+      selected_values: unique.map((i) => String(opts[i]?.value ?? "")),
+      selected_labels: unique.map((i) => String(opts[i]?.label ?? "")),
+      custom,
+    };
+  };
+  if (opts.length > 0) {
+    if (/^[\d\s,，、;；./]+$/.test(raw)) {
+      const nums = [...raw.matchAll(/\d+/g)]
+        .map((m) => parseInt(m[0], 10))
+        .filter((n) => n >= 1 && n <= opts.length);
+      if (nums.length > 0) {
+        const picked = multiSelect ? nums : nums.slice(0, 1);
+        return makeResult(picked.map((n) => n - 1));
+      }
+    }
+    const lower = raw.toLowerCase();
+    const exact = opts.findIndex((o) => {
+      const label = String(o?.label ?? "").trim().toLowerCase();
+      const value = String(o?.value ?? "").trim().toLowerCase();
+      return label === lower || value === lower;
+    });
+    if (exact >= 0) return makeResult([exact]);
+    if (multiSelect) {
+      const parts = raw
+        .split(/[,，、;；\n]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (parts.length > 1) {
+        const indices = [];
+        for (const part of parts) {
+          const idx = opts.findIndex((o) => {
+            const label = String(o?.label ?? "").trim().toLowerCase();
+            const value = String(o?.value ?? "").trim().toLowerCase();
+            return label === part || value === part;
+          });
+          if (idx >= 0) indices.push(idx);
+        }
+        if (indices.length === parts.length) return makeResult(indices);
+      }
+    }
+  }
+  return makeResult([], raw);
 }
 
 /** 解析 QQ INTERACTION_CREATE 事件（字段位于 event.data.resolved） */

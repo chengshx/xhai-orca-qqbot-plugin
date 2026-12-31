@@ -6,10 +6,11 @@ export const PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const PAIR_CODE_LENGTH = 6;
 export const PAIR_CODE_TTL_MS = 10 * 60 * 1000;
 export const PAIR_PRUNE_AFTER_EXPIRY_MS = 60 * 60 * 1000;
-export const PAIR_PURPOSES = ["allow-c2c", "allow-group"];
+export const PAIR_PURPOSES = ["allow-c2c", "allow-group", "command"];
 export const PAIR_PURPOSE_LABEL = {
   "allow-c2c": "私聊白名单",
   "allow-group": "群白名单",
+  command: "固定指令白名单",
 };
 const MAX_CHALLENGES = 20;
 const MAX_CLAIMS = 200;
@@ -63,12 +64,29 @@ function cloneChallenge(challenge) {
   };
 }
 
+function normalizeProfiles(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [openid, profile] of Object.entries(raw)) {
+    const id = String(openid || "").trim();
+    if (!id || !profile || typeof profile !== "object") continue;
+    out[id] = {
+      nickname: String(profile.nickname || "").trim().slice(0, 80),
+      scene: ["c2c", "group", "command"].includes(profile.scene) ? profile.scene : "c2c",
+      sceneName: String(profile.sceneName || "").trim().slice(0, 120),
+      claimedAt: Number(profile.claimedAt) || 0,
+    };
+  }
+  return out;
+}
+
 export function normalizePairingState(raw) {
   const list = Array.isArray(raw?.challenges) ? raw.challenges : [];
   return {
     challenges: list
       .filter((c) => c && typeof c === "object" && PAIR_PURPOSES.includes(c.purpose) && c.code)
       .map(cloneChallenge),
+    profiles: normalizeProfiles(raw?.profiles),
   };
 }
 
@@ -76,6 +94,7 @@ export function prunePairingState(state, now = Date.now()) {
   const normalized = normalizePairingState(state);
   return {
     challenges: normalized.challenges.filter((c) => c.expiresAt > now - PAIR_PRUNE_AFTER_EXPIRY_MS),
+    profiles: normalized.profiles,
   };
 }
 
@@ -104,26 +123,46 @@ export function issuePairChallenge(state, purpose, { now = Date.now(), random, t
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, MAX_CHALLENGES);
   }
-  return { state: { challenges }, challenge: cloneChallenge(challenge) };
+  return { state: { challenges, profiles: base.profiles }, challenge: cloneChallenge(challenge) };
 }
 
 export function endPairChallenge(state, rawCode, now = Date.now()) {
   const code = normalizePairCode(rawCode);
   const base = prunePairingState(state, now);
   const next = base.challenges.filter((c) => c.code !== code);
-  return { state: { challenges: next }, ended: next.length !== base.challenges.length };
+  return {
+    state: { challenges: next, profiles: base.profiles },
+    ended: next.length !== base.challenges.length,
+  };
 }
 
 export function revokePairIdentity(state, purpose, openid) {
   const id = String(openid || "").trim();
   if (!id || !PAIR_PURPOSES.includes(purpose)) return { state: normalizePairingState(state), changed: false };
   let changed = false;
-  const challenges = normalizePairingState(state).challenges.map((c) => {
+  const normalized = normalizePairingState(state);
+  const challenges = normalized.challenges.map((c) => {
     if (c.purpose !== purpose || c.revokedOpenids.includes(id)) return c;
     changed = true;
     return { ...c, revokedOpenids: [...c.revokedOpenids, id] };
   });
-  return { state: { challenges }, changed };
+  return { state: { challenges, profiles: normalized.profiles }, changed };
+}
+
+export function upsertMemberProfile(state, openid, profile) {
+  const id = String(openid || "").trim();
+  const base = normalizePairingState(state);
+  if (!id) return base;
+  const prev = base.profiles[id] || {};
+  const nickname = profile?.nickname !== undefined ? String(profile.nickname || "").trim().slice(0, 80) : prev.nickname || "";
+  const scene = ["c2c", "group", "command"].includes(profile?.scene) ? profile.scene : prev.scene || "c2c";
+  const sceneName =
+    profile?.sceneName !== undefined ? String(profile.sceneName || "").trim().slice(0, 120) : prev.sceneName || "";
+  const claimedAt = Number(profile?.claimedAt) || prev.claimedAt || 0;
+  return {
+    challenges: base.challenges,
+    profiles: { ...base.profiles, [id]: { nickname, scene, sceneName, claimedAt } },
+  };
 }
 
 export function validatePairClaim(state, { code: rawCode, purpose, openid: rawOpenid, now = Date.now() } = {}) {
@@ -157,7 +196,17 @@ export function recordPairClaim(state, rawCode, claim) {
     const rest = c.claims.filter((item) => item.openid !== openid);
     return { ...c, claims: [...rest, entry].slice(-MAX_CLAIMS) };
   });
-  return { challenges };
+  let next = { challenges, profiles: base.profiles };
+  const nickname = String(claim.nickname || "").trim();
+  if (nickname || claim.sceneName) {
+    next = upsertMemberProfile(next, openid, {
+      nickname: nickname || undefined,
+      scene: claim.scene === "group" ? "group" : claim.scene === "command" ? "command" : undefined,
+      sceneName: claim.sceneName,
+      claimedAt: claim.claimedAt,
+    });
+  }
+  return next;
 }
 
 export function listActivePairChallenges(state, now = Date.now()) {
@@ -167,12 +216,68 @@ export function listActivePairChallenges(state, now = Date.now()) {
     .map((c) => ({ ...c, claims: c.claims.map((item) => ({ ...item })) }));
 }
 
+/** 手动/导入白名单文本解析：每行或逗号分隔，支持 `openid:昵称` / `openid:"带逗号的昵称"` */
+export function parseWhitelistEntries(text) {
+  const entries = [];
+  const makeEntry = (input, openid, nickname) => {
+    const id = String(openid ?? "").trim();
+    const inputStr = String(input ?? "").trim();
+    if (!id || id.length > 1024 || /[\s\0]/.test(id)) return { input: inputStr || id, message: "OpenID 无效" };
+    return { input: inputStr, openid: id, nickname: String(nickname ?? "").trim().slice(0, 80) };
+  };
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/[:：]\s*"/.test(line)) {
+      const quoted = /^([^:：,，;；]+)[:：]\s*("(?:[^"\\]|\\.)*")$/.exec(line);
+      if (quoted?.[1] && quoted[2]) {
+        try {
+          entries.push(makeEntry(line, quoted[1], JSON.parse(quoted[2])));
+          continue;
+        } catch {
+          /* fall through to invalid quoted format */
+        }
+      }
+      entries.push({ input: line, message: "带引号的昵称格式无效，请每行填写一个 OpenID。" });
+      continue;
+    }
+    const parts = line
+      .split(/[,，;；]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const colon = part.search(/[:：]/);
+      if (colon < 0) entries.push(makeEntry(part, part, ""));
+      else entries.push(makeEntry(part, part.slice(0, colon), part.slice(colon + 1)));
+    }
+  }
+  return entries;
+}
+
+/** 生成白名单 CSV（昵称, OpenID, 名单类型）；对以 = + - @ 开头的单元格做公式注入中和 */
+export function toWhitelistCsv(rows, { bom = false } = {}) {
+  const field = (value) => {
+    const raw = String(value ?? "");
+    const safe = /^\s*[=+@-]|^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+  const lines = [
+    ["昵称", "OpenID", "名单类型"],
+    ...(Array.isArray(rows) ? rows : []).map((row) => [
+      row?.nickname || "",
+      row?.openid || "",
+      row?.listType || "",
+    ]),
+  ];
+  return `${bom ? "\uFEFF" : ""}${lines.map((row) => row.map(field).join(",")).join("\r\n")}\r\n`;
+}
+
 /** 写给 bridge 的 pairing.json：保留过期 1 小时内的条目，用于区分“过期”和“无效” */
 export function pairingFilePayload(state, now = Date.now()) {
   return {
     updatedAt: now,
     challenges: prunePairingState(state, now).challenges
-      .filter((c) => c.purpose === "allow-c2c" || c.purpose === "allow-group")
+      .filter((c) => PAIR_PURPOSES.includes(c.purpose))
       .map((c) => ({
         code: c.code,
         purpose: c.purpose,

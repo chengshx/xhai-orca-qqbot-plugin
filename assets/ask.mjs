@@ -3,9 +3,12 @@
 // 用法：
 //   node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> --title "操作确认" --text "将删除 xxx，是否允许？"
 //   node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> --text "请选择处理方式" --option "允许=allow" --option "拒绝=deny"
+//   node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> --text "可多选" --multi --option "A=a" --option "B=b" --option "C=c"
+//   node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> --text "请说明原因" --free-text
 // 输出 JSON（stdout）：
 //   确认模式：{"ok":true,"decision":"allow","value":"allow","label":"✅ 允许一次",...}
-//   提问模式：{"ok":true,"decision":"<value>","value":"<value>","label":"...","index":0,...}
+//   提问模式：{"ok":true,"decision":"<value>","value":"<value>","label":"...","index":0,"selected_values":["..."],"selected_labels":["..."],"custom":""}
+//   多选/自由文本：selected_values、selected_labels 为数组，custom 非空表示用户直接输入了文本。
 //   timeout/cancelled 时 decision 为 "timeout" / "cancelled"，不得视为允许。
 import fs from "node:fs";
 import path from "node:path";
@@ -45,8 +48,10 @@ function usage() {
     [
       "用法：node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> [--title <标题>] [--text <说明> | --text-file <文件>] [--timeout <秒>]",
       "  默认发送「允许一次 / 拒绝」确认按钮；提供 --option \"标签=值\"（可重复，1-6 个）时改为单选提问。",
+      "  多选提问：追加 --multi（需提供 --option，1-6 个），用户回复编号如 1,3 或选项名；单选/多选都支持文本编号或自由文本作答。",
+      "  自由文本提问：追加 --free-text（不传 --option），用户直接回复文本。",
       "  --chat-type c2c 时 target 为 user_openid；group 时 target 为 group_openid。",
-      "  仅当输出 decision 为 allow（确认模式）或所选选项值时才可继续执行；timeout/cancelled 一律不得执行。",
+      "  仅当输出 decision 不为 deny/timeout/cancelled 时才可继续（确认模式需 decision=allow；提问模式看 selected_values/custom）。",
     ].join("\n"),
   );
   process.exit(2);
@@ -101,9 +106,19 @@ if (!msgId || (chatType !== "c2c" && chatType !== "group") || !target || !text.t
 }
 
 const optionArgs = allValues(args.option).map((item) => String(item || "").trim()).filter(Boolean);
-const mode = optionArgs.length ? "question" : "approval";
+const multi = args.multi === "true" || args["multi-select"] === "true";
+const freeText = args["free-text"] === "true";
+if (multi && optionArgs.length === 0) {
+  console.error("--multi 需要至少 1 个 --option。");
+  usage();
+}
+if (freeText && optionArgs.length > 0) {
+  console.error("--free-text 不能和 --option 同时使用。");
+  usage();
+}
+const mode = optionArgs.length || multi || freeText ? "question" : "approval";
 let options = [];
-if (mode === "question") {
+if (mode === "question" && optionArgs.length) {
   for (const raw of optionArgs) {
     const eq = raw.indexOf("=");
     if (eq > 0) options.push({ label: raw.slice(0, eq).trim(), value: raw.slice(eq + 1).trim() });
@@ -131,6 +146,7 @@ const payload =
         title,
         question: text,
         options,
+        multi_select: multi,
         timeout_ms: timeoutSec * 1000,
         user_openid: userOpenid,
         user_name: userName,

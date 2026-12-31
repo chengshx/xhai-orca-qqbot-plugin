@@ -9,6 +9,7 @@ import {
   encodeButtonData,
   formatAskText,
   normalizeAskOptions,
+  parseAskTextAnswer,
   parseInteractionEvent,
   parseOpenidList,
   validateAskClick,
@@ -65,6 +66,46 @@ test("确认/提问选项规范化与键盘结构", () => {
   assert.equal(decodeButtonData(questionKeyboard.content.rows[0].buttons[1].action.data).t, "question");
   const many = normalizeAskOptions(["1", "2", "3"]);
   assert.equal(buildAskKeyboard("n", many.options, "question").content.rows.length, 2);
+});
+
+test("问答文本作答解析：编号/选项名/多选/自由文本", () => {
+  const options = [
+    { label: "方案 A", value: "a" },
+    { label: "方案 B", value: "b" },
+    { label: "方案 C", value: "c" },
+  ];
+  assert.equal(parseAskTextAnswer(options, ""), null);
+  assert.deepEqual(parseAskTextAnswer(options, "1").selected_values, ["a"]);
+  assert.deepEqual(parseAskTextAnswer(options, "1,3").selected_values, ["a"]);
+  assert.deepEqual(parseAskTextAnswer(options, "1,3", { multiSelect: true }).selected_values, ["a", "c"]);
+  assert.deepEqual(parseAskTextAnswer(options, "1、1、3", { multiSelect: true }).selected_values, ["a", "c"]);
+  assert.deepEqual(parseAskTextAnswer(options, "方案 B").selected_values, ["b"]);
+  assert.deepEqual(parseAskTextAnswer(options, "c").selected_values, ["c"]);
+  assert.deepEqual(parseAskTextAnswer(options, "方案 A, 方案 C", { multiSelect: true }).selected_values, ["a", "c"]);
+  const custom = parseAskTextAnswer(options, "我想要方案 D");
+  assert.deepEqual(custom.selected_values, []);
+  assert.equal(custom.custom, "我想要方案 D");
+  const free = parseAskTextAnswer([], "这是自由回答", { multiSelect: true });
+  assert.equal(free.custom, "这是自由回答");
+  assert.equal(normalizeAskOptions([], { allowEmpty: true }).ok, true);
+  assert.equal(normalizeAskOptions([]).ok, false);
+});
+
+test("多选/自由文本提问渲染文案", () => {
+  const multi = formatAskText({
+    mode: "question",
+    question: "选择要导出的字段",
+    options: [{ label: "A" }, { label: "C" }],
+    multiSelect: true,
+    timeoutMs: 300000,
+  });
+  assert.ok(multi.includes("（可多选）"));
+  assert.ok(multi.includes("1,3"));
+  const free = formatAskText({ mode: "question", question: "请说明原因", options: [], timeoutMs: 60000 });
+  assert.ok(free.includes("直接回复你的答案"));
+  assert.ok(free.includes("1 分钟"));
+  const noBtn = formatAskText({ mode: "question", question: "选一个", options: [{ label: "A" }], hasButtons: false });
+  assert.ok(noBtn.includes("回复编号选择"));
 });
 
 test("确认/提问文本渲染包含关键信息", () => {

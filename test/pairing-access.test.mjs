@@ -10,8 +10,11 @@ import {
   normalizePairCode,
   normalizePairingState,
   pairingFilePayload,
+  parseWhitelistEntries,
   recordPairClaim,
   revokePairIdentity,
+  toWhitelistCsv,
+  upsertMemberProfile,
   validatePairClaim,
 } from "../assets/pairing.mjs";
 import {
@@ -112,6 +115,63 @@ test("配对码认领校验与撤销栅栏", () => {
   assert.ok(normalizePairingState({ challenges: [{ purpose: "bad", code: "X" }] }).challenges.length === 0);
 });
 
+test("固定指令白名单配对码、成员昵称保存与白名单文本解析/CSV 导出", () => {
+  const t0 = 3_000_000;
+  const issued = issuePairChallenge({ challenges: [], profiles: { EXIST: { nickname: "旧昵称" } } }, "command", {
+    now: t0,
+    random: () => 0.3,
+  });
+  const code = issued.challenge.code;
+  assert.ok(validatePairClaim(issued.state, { code, purpose: "command", openid: "U1", now: t0 }).ok);
+  let state = recordPairClaim(issued.state, code, {
+    openid: "U1",
+    nickname: "小明",
+    scene: "c2c",
+    sceneName: "私聊",
+    claimedAt: t0 + 100,
+    state: "added",
+  });
+  assert.equal(state.profiles.U1.nickname, "小明");
+  assert.equal(state.profiles.EXIST.nickname, "旧昵称");
+  state = upsertMemberProfile(state, "G1", { nickname: "测试群", scene: "group", sceneName: "群聊", claimedAt: t0 });
+  assert.equal(state.profiles.G1.scene, "group");
+  const revoked = revokePairIdentity(state, "command", "U1");
+  assert.equal(revoked.state.profiles.U1.nickname, "小明");
+  const file = pairingFilePayload(revoked.state, t0 + 300);
+  assert.ok(file.challenges.some((c) => c.purpose === "command" && c.revokedOpenids.includes("U1")));
+  const ended = endPairChallenge(revoked.state, code, t0 + 200);
+  assert.equal(ended.state.profiles.U1.nickname, "小明");
+
+  const entries = parseWhitelistEntries(
+    [
+      "A1:小明",
+      "B2",
+      "C3,D4:小四",
+      'E5: "带逗号的昵称,测试"',
+      "bad id:张三",
+      'F6: "未闭合',
+    ].join("\n"),
+  );
+  assert.deepEqual(entries[0], { input: "A1:小明", openid: "A1", nickname: "小明" });
+  assert.deepEqual(entries[1], { input: "B2", openid: "B2", nickname: "" });
+  assert.equal(entries[2].openid, "C3");
+  assert.equal(entries[3].openid, "D4");
+  assert.equal(entries[3].nickname, "小四");
+  assert.equal(entries[4].nickname, "带逗号的昵称,测试");
+  assert.ok(entries[5].message);
+  assert.ok(entries[6].message);
+  const csv = toWhitelistCsv(
+    [
+      { nickname: "小明", openid: "A1", listType: "私聊白名单" },
+      { nickname: '=HYPERLINK("x")', openid: "B2", listType: "群白名单" },
+    ],
+    { bom: true },
+  );
+  assert.ok(csv.startsWith('\uFEFF"昵称","OpenID","名单类型"\r\n'));
+  assert.ok(csv.includes('"小明","A1","私聊白名单"'));
+  assert.ok(csv.includes(`"'=HYPERLINK(""x"")"`));
+});
+
 test("运行时配置解析访问模式、指令权限、消息处理方式与配对相关列表", () => {
   const b64 = (v) => Buffer.from(JSON.stringify(v), "utf8").toString("base64");
   const prompt = [
@@ -124,6 +184,7 @@ test("运行时配置解析访问模式、指令权限、消息处理方式与�
     "messageHandlingMode=interrupt",
     `allowedC2CBase64=${b64(["U1", "U2"])}`,
     `allowedGroupsBase64=${b64(["G1"])}`,
+    `commandOpenidsBase64=${b64(["C1"])}`,
     "[/qqbot-config]",
   ].join("\n");
   const cfg = runtimeCfgFromPrompt(prompt, {});
@@ -133,6 +194,7 @@ test("运行时配置解析访问模式、指令权限、消息处理方式与�
   assert.equal(cfg.messageHandlingMode, "interrupt");
   assert.deepEqual(cfg.allowedC2C, ["U1", "U2"]);
   assert.deepEqual(cfg.allowedGroups, ["G1"]);
+  assert.deepEqual(cfg.commandOpenids, ["C1"]);
   assert.equal(cfg.accessFromPrompt, true);
 
   const legacy = runtimeCfgFromPrompt("[qqbot-config]\nwakeKeywords=小助理\n[/qqbot-config]", {});

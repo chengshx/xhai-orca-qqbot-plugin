@@ -37,7 +37,7 @@ export function mergeBuiltinAliases(commands) {
   return commands;
 }
 export const ACCESS_MODES = ["allowlist", "open", "disabled"];
-export const COMMAND_ACCESS_MODES = ["open", "admin", "disabled"];
+export const COMMAND_ACCESS_MODES = ["open", "admin", "allowlist", "disabled"];
 export const MESSAGE_HANDLING_MODES = ["queue", "interrupt"];
 const DEFAULT_ACCESS_CONFIG = {
   c2cAccessMode: "allowlist",
@@ -117,6 +117,7 @@ export function createInitialRuntimeConfig() {
     ...DEFAULT_ACCESS_CONFIG,
     allowedC2C: [],
     allowedGroups: [],
+    commandOpenids: [],
     accessFromPrompt: false,
     commands: defaultRuntimeCommands(),
     phrases: {},
@@ -160,7 +161,8 @@ export function runtimeCfgFromPrompt(prompt, previous = {}) {
     Object.prototype.hasOwnProperty.call(map, "commandAccessMode") ||
     Object.prototype.hasOwnProperty.call(map, "messageHandlingMode") ||
     Object.prototype.hasOwnProperty.call(map, "allowedC2CBase64") ||
-    Object.prototype.hasOwnProperty.call(map, "allowedGroupsBase64");
+    Object.prototype.hasOwnProperty.call(map, "allowedGroupsBase64") ||
+    Object.prototype.hasOwnProperty.call(map, "commandOpenidsBase64");
   const prev = previous && typeof previous === "object" ? previous : {};
   const c2cAccessMode = normalizeMode(
     Object.prototype.hasOwnProperty.call(map, "c2cAccessMode") ? map.c2cAccessMode : prev.c2cAccessMode,
@@ -184,8 +186,10 @@ export function runtimeCfgFromPrompt(prompt, previous = {}) {
   );
   const listC2C = decodePromptList(map, "allowedC2CBase64");
   const listGroups = decodePromptList(map, "allowedGroupsBase64");
+  const listCommand = decodePromptList(map, "commandOpenidsBase64");
   const allowedC2C = listC2C !== null ? listC2C : Array.isArray(prev.allowedC2C) ? prev.allowedC2C : [];
   const allowedGroups = listGroups !== null ? listGroups : Array.isArray(prev.allowedGroups) ? prev.allowedGroups : [];
+  const commandOpenids = listCommand !== null ? listCommand : Array.isArray(prev.commandOpenids) ? prev.commandOpenids : [];
   return {
     wakeKeywords,
     wakeWindowMinutes,
@@ -197,6 +201,7 @@ export function runtimeCfgFromPrompt(prompt, previous = {}) {
     messageHandlingMode,
     allowedC2C,
     allowedGroups,
+    commandOpenids,
     accessFromPrompt: hasAccessField,
   };
 }
