@@ -10,6 +10,8 @@ const CONFIG_INPUT_IDS = [
   "groupAccessMode",
   "wakeKeywords",
   "wakeWindowMinutes",
+  "groupReplyMentionMode",
+  "groupMemberNicknames",
   "replyPort",
   "maxContextMessages",
   "maxReplyChars",
@@ -1116,7 +1118,62 @@ const DECISION_OUTCOME_META = {
   local_command: { label: "本地指令", badge: "primary" },
   status_query: { label: "进度查询", badge: "primary" },
   ignored: { label: "未处理", badge: "neutral" },
+  pairing_claim: { label: "配对码认领", badge: "success" },
+  pairing_wrong_scene: { label: "配对码场景不符", badge: "warning" },
+  pairing_revoked: { label: "配对码已撤销", badge: "warning" },
+  pairing_expired: { label: "配对码已过期", badge: "neutral" },
+  pairing_disabled: { label: "配对码接入已关闭", badge: "neutral" },
+  approval_allow: { label: "按钮已允许", badge: "success" },
+  approval_deny: { label: "按钮已拒绝", badge: "danger" },
+  approval_timeout: { label: "按钮确认超时", badge: "warning" },
+  approval_rejected: { label: "按钮点击被拒", badge: "warning" },
+  question_selected: { label: "问答已选择", badge: "primary" },
+  question_answered: { label: "问答文本作答", badge: "primary" },
 };
+
+function decisionOutcomeGroup(outcome) {
+  const o = String(outcome || "");
+  if (o.startsWith("pairing_")) return "pairing";
+  if (o.startsWith("approval_") || o.startsWith("question_")) return "interaction";
+  return o;
+}
+
+function getDecisionFilters() {
+  return {
+    keyword: val("decisionKeyword").trim().toLowerCase(),
+    outcome: val("decisionOutcome"),
+    chatType: val("decisionChatType"),
+    role: val("decisionRole"),
+  };
+}
+
+function filterDecisionItems(items) {
+  const filters = getDecisionFilters();
+  if (!filters.keyword && !filters.outcome && !filters.chatType && !filters.role) return items;
+  return items.filter((d) => {
+    if (filters.outcome && decisionOutcomeGroup(d.outcome) !== filters.outcome) return false;
+    if (filters.chatType && d.chatType !== filters.chatType) return false;
+    if (filters.role && String(d.userRole || "") !== filters.role) return false;
+    if (filters.keyword) {
+      const hay = [
+        d.content,
+        d.userName,
+        d.reason,
+        d.keywordMatched,
+        d.msgId,
+        d.chatKey,
+        d.userRole,
+        d.wakeReason,
+        d.quoted,
+        d.outcome,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(filters.keyword)) return false;
+    }
+    return true;
+  });
+}
 
 function renderDecisionRow(d) {
   const chatType = d.chatType === "c2c" ? "c2c" : "group";
@@ -1149,20 +1206,73 @@ function renderDecisionRow(d) {
   return row;
 }
 
+const DECISION_PAGE_SIZE = 10;
+let decisionPage = 1;
+let lastDecisionsRes = null;
+
+function renderDecisionPager(total, totalPages) {
+  const pager = $("decisionPager");
+  if (!pager) return;
+  if (totalPages <= 1) {
+    pager.classList.add("hidden");
+    pager.replaceChildren();
+    return;
+  }
+  pager.classList.remove("hidden");
+  pager.replaceChildren();
+  const prev = el("button", "btn ghost sm", "上一页");
+  prev.type = "button";
+  prev.disabled = decisionPage <= 1;
+  prev.addEventListener("click", () => {
+    if (decisionPage <= 1) return;
+    decisionPage -= 1;
+    renderDecisions(lastDecisionsRes);
+  });
+  const info = el("span", "pager-info", `第 ${decisionPage} / ${totalPages} 页 · 共 ${total} 条`);
+  const next = el("button", "btn ghost sm", "下一页");
+  next.type = "button";
+  next.disabled = decisionPage >= totalPages;
+  next.addEventListener("click", () => {
+    if (decisionPage >= totalPages) return;
+    decisionPage += 1;
+    renderDecisions(lastDecisionsRes);
+  });
+  pager.append(prev, info, next);
+}
+
 function renderDecisions(res) {
+  lastDecisionsRes = res;
   const list = $("decisionList");
+  const countEl = $("decisionCount");
   if (!list) return;
   list.replaceChildren();
   if (!res || res.available === false) {
+    if (countEl) countEl.textContent = "";
+    renderDecisionPager(0, 0);
     list.append(el("div", "blocked-empty", res?.reason || "暂时无法读取最近决策"));
     return;
   }
   const items = Array.isArray(res.decisions) ? res.decisions : [];
-  if (!items.length) {
-    list.append(el("div", "blocked-empty", "暂无消息决策记录"));
+  const filtered = filterDecisionItems(items);
+  if (countEl) {
+    countEl.textContent = !items.length
+      ? ""
+      : filtered.length === items.length
+        ? `（${items.length} 条）`
+        : `（筛选 ${filtered.length} / 共 ${items.length} 条）`;
+  }
+  if (!items.length || !filtered.length) {
+    decisionPage = 1;
+    renderDecisionPager(0, 0);
+    list.append(el("div", "blocked-empty", items.length ? "没有符合筛选条件的记录" : "暂无消息决策记录"));
     return;
   }
-  for (const item of items) list.append(renderDecisionRow(item));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / DECISION_PAGE_SIZE));
+  if (decisionPage > totalPages) decisionPage = totalPages;
+  if (decisionPage < 1) decisionPage = 1;
+  const start = (decisionPage - 1) * DECISION_PAGE_SIZE;
+  for (const item of filtered.slice(start, start + DECISION_PAGE_SIZE)) list.append(renderDecisionRow(item));
+  renderDecisionPager(filtered.length, totalPages);
 }
 
 async function addToWhitelist(chatKey, userName = "") {
@@ -1587,6 +1697,22 @@ async function init() {
   wire("refreshDecisionsBtn", async () => {
     const res = await refreshDecisions();
     if (res && res.ok !== false) showToast("决策记录已刷新", "info");
+  });
+  const onDecisionFilterChange = () => {
+    decisionPage = 1;
+    renderDecisions(lastDecisionsRes);
+  };
+  const decisionKeywordInput = $("decisionKeyword");
+  if (decisionKeywordInput) decisionKeywordInput.addEventListener("input", onDecisionFilterChange);
+  for (const id of ["decisionOutcome", "decisionChatType", "decisionRole"]) {
+    const node = $(id);
+    if (node) node.addEventListener("change", onDecisionFilterChange);
+  }
+  wire("clearDecisionFiltersBtn", async () => {
+    for (const id of ["decisionKeyword", "decisionOutcome", "decisionChatType", "decisionRole"]) setVal(id, "");
+    decisionPage = 1;
+    renderDecisions(lastDecisionsRes);
+    showToast("已清空筛选条件", "info");
   });
   wire("goConfigWhitelistBtn", async () => {
     setActiveTab("config");

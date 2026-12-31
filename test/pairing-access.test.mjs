@@ -4,6 +4,7 @@ import {
   PAIR_CODE_TTL_MS,
   endPairChallenge,
   extractPairingCode,
+  formatWhitelistEntry,
   generatePairCode,
   issuePairChallenge,
   listActivePairChallenges,
@@ -160,6 +161,11 @@ test("固定指令白名单配对码、成员昵称保存与白名单文本解�
   assert.equal(entries[4].nickname, "带逗号的昵称,测试");
   assert.ok(entries[5].message);
   assert.ok(entries[6].message);
+  assert.equal(formatWhitelistEntry("A1", "小明"), "A1:小明");
+  assert.equal(formatWhitelistEntry("A1", "带,逗号"), 'A1:"带,逗号"');
+  assert.deepEqual(parseWhitelistEntries(formatWhitelistEntry("A1", "带,逗号")), [
+    { input: 'A1:"带,逗号"', openid: "A1", nickname: "带,逗号" },
+  ]);
   const csv = toWhitelistCsv(
     [
       { nickname: "小明", openid: "A1", listType: "私聊白名单" },

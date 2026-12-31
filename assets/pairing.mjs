@@ -254,6 +254,14 @@ export function parseWhitelistEntries(text) {
   return entries;
 }
 
+/** 格式化单条 `openid:昵称`（含分隔符/引号时用 JSON 引号包裹，便于 parseWhitelistEntries 原样还原） */
+export function formatWhitelistEntry(openid, nickname) {
+  const id = String(openid ?? "").trim();
+  const name = String(nickname ?? "").trim().slice(0, 80);
+  if (!name) return id;
+  return /[,，;；:"\r\n]/.test(name) ? `${id}:${JSON.stringify(name)}` : `${id}:${name}`;
+}
+
 /** 生成白名单 CSV（昵称, OpenID, 名单类型）；对以 = + - @ 开头的单元格做公式注入中和 */
 export function toWhitelistCsv(rows, { bom = false } = {}) {
   const field = (value) => {
@@ -274,9 +282,11 @@ export function toWhitelistCsv(rows, { bom = false } = {}) {
 
 /** 写给 bridge 的 pairing.json：保留过期 1 小时内的条目，用于区分“过期”和“无效” */
 export function pairingFilePayload(state, now = Date.now()) {
+  const pruned = prunePairingState(state, now);
   return {
     updatedAt: now,
-    challenges: prunePairingState(state, now).challenges
+    profiles: pruned.profiles,
+    challenges: pruned.challenges
       .filter((c) => PAIR_PURPOSES.includes(c.purpose))
       .map((c) => ({
         code: c.code,

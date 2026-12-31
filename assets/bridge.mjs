@@ -42,6 +42,7 @@ import {
 import {
   extractPairingCode,
   normalizePairingState,
+  parseWhitelistEntries,
   validatePairClaim,
 } from "./pairing.mjs";
 import {
@@ -125,6 +126,8 @@ const cfg = {
   groupMemoryPolicy: "admin",
   groupRateLimitPerMinute: 10,
   groupQuietHours: "",
+  groupReplyMentionMode: "mention",
+  groupMemberNicknames: "",
   sendFileRestrictPaths: false,
   sendFileExtraRoots: "",
   logFile: "logs/bridge.log",
@@ -1024,7 +1027,7 @@ async function buildInboundAttachmentNotes(attachments, { msgId, label = "" }) {
 }
 
 // ---------- 配对码白名单认领 ----------
-let pairingFileCache = { path: "", mtimeMs: -1, size: -1, challenges: [] };
+let pairingFileCache = { path: "", mtimeMs: -1, size: -1, challenges: [], profiles: {} };
 function loadPairingChallenges() {
   const filePath = path.resolve(configDir, cfg.pairingFile || "pairing.json");
   try {
@@ -1038,10 +1041,16 @@ function loadPairingChallenges() {
     }
     const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
     const normalized = normalizePairingState(data);
-    pairingFileCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, challenges: normalized.challenges };
-    return normalized.challenges;
+    pairingFileCache = {
+      path: filePath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      challenges: normalized.challenges,
+      profiles: normalized.profiles || {},
+    };
+    return pairingFileCache.challenges;
   } catch {
-    pairingFileCache = { path: filePath, mtimeMs: -1, size: -1, challenges: [] };
+    pairingFileCache = { path: filePath, mtimeMs: -1, size: -1, challenges: [], profiles: {} };
     return [];
   }
 }
@@ -1319,7 +1328,10 @@ async function handleMessage(chatType, d, opts = {}) {
   }
   expireIdleLocalContext(chatKey, receivedAt);
 
-  const userName = String(opts.userName ?? d?.author?.member_nickname ?? d?.author?.username ?? "");
+  let userName = String(opts.userName ?? d?.author?.member_nickname ?? d?.author?.username ?? "");
+  if (chatType === "group" && userOpenid) {
+    userName = effectiveGroupNickname(userOpenid, userName);
+  }
   const wakeReason = opts.wakeReason || (chatType === "c2c" ? "direct" : "mention");
   const eventType =
     opts.eventType || (chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE");
@@ -2021,6 +2033,42 @@ async function sendQQMediaPassive(chatType, target, msgId, seq, fileInfo) {
   recordBotRef(chatType, target, data);
   return data;
 }
+// ---------- 群成员昵称映射 / 群聊回复称呼 ----------
+let groupNicknameCache = { raw: null, map: new Map() };
+function getGroupNicknameMap() {
+  const raw = String(cfg.groupMemberNicknames || "");
+  if (groupNicknameCache.raw === raw) return groupNicknameCache.map;
+  const map = new Map();
+  for (const entry of parseWhitelistEntries(raw)) {
+    if (!entry.message && entry.openid && entry.nickname) map.set(entry.openid, entry.nickname);
+  }
+  groupNicknameCache = { raw, map };
+  return map;
+}
+function effectiveGroupNickname(openid, fallback = "") {
+  const id = String(openid || "").trim();
+  const mapped = getGroupNicknameMap().get(id);
+  if (mapped) return mapped;
+  // 其次使用白名单成员资料中的昵称（panel 成员列表改名/配对码认领时记录）
+  loadPairingChallenges();
+  const profileName = pairingFileCache.profiles?.[id]?.nickname;
+  if (profileName) return profileName;
+  return String(fallback || "");
+}
+function groupReplyMentionMode() {
+  const mode = String(cfg.groupReplyMentionMode || "mention").trim().toLowerCase();
+  return ["mention", "nickname", "none"].includes(mode) ? mode : "mention";
+}
+function buildReplyPrefix(chatType, opts = {}, { plain = false } = {}) {
+  if (chatType !== "group" || opts.includeMention === false) return "";
+  const mode = groupReplyMentionMode();
+  if (mode === "none") return "";
+  const name = String(opts.userName || "").replace(/[<>]/g, "").trim().slice(0, 30);
+  if (mode === "nickname") return name ? `@${name} ` : "";
+  // mention 模式：Markdown 用 QQ 原生 @；纯文本兜底用 @昵称
+  if (!plain && opts.mentionOpenid) return `<qqbot-at-user id="${opts.mentionOpenid}" /> `;
+  return name ? `@${name} ` : "";
+}
 function logOutboundText(kind, chatType, target, msgId, seq, msgType, content, extra = "") {
   const mode = msgType === 2 ? "Markdown" : "纯文本";
   const anchor = msgId ? ` msg_id=${msgId} msg_seq=${seq}` : "";
@@ -2030,9 +2078,8 @@ function logOutboundText(kind, chatType, target, msgId, seq, msgType, content, e
   );
 }
 async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
-  const mentionOpenid =
-    chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
-  const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  const markdownPrefix = buildReplyPrefix(chatType, opts, { plain: false });
+  const markdownContent = markdownPrefix ? `${markdownPrefix}${content}` : content;
   const keyboard = opts.keyboard && typeof opts.keyboard === "object" ? opts.keyboard : null;
   try {
     const body = {
@@ -2053,8 +2100,8 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
       throw e;
     }
     log("warn", `Markdown 消息发送失败，改用纯文本：${e.message}`);
-    const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
-    const plainContent = prefix + content;
+    const plainPrefix = buildReplyPrefix(chatType, opts, { plain: true });
+    const plainContent = plainPrefix + content;
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
       msg_type: 0,
       content: plainContent,
@@ -2067,8 +2114,8 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   }
 }
 async function sendQQActive(chatType, target, content, opts = {}) {
-  const mentionOpenid = chatType === "group" && opts.mentionOpenid ? opts.mentionOpenid : "";
-  const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  const markdownPrefix = buildReplyPrefix(chatType, opts, { plain: false });
+  const markdownContent = markdownPrefix ? `${markdownPrefix}${content}` : content;
   const keyboard = opts.keyboard && typeof opts.keyboard === "object" ? opts.keyboard : null;
   try {
     const body = {
@@ -2086,8 +2133,8 @@ async function sendQQActive(chatType, target, content, opts = {}) {
       throw e;
     }
     log("warn", `Markdown 主动消息发送失败，改用纯文本：${e.message}`);
-    const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
-    const plainContent = prefix + content;
+    const plainPrefix = buildReplyPrefix(chatType, opts, { plain: true });
+    const plainContent = plainPrefix + content;
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: plainContent });
     recordBotRef(chatType, target, data);
     logOutboundText("主动（降级纯文本）", chatType, target, "", "", 0, plainContent);
@@ -3149,7 +3196,8 @@ async function handleGroupFullMessage(d) {
   const chatKey = `group:${groupOpenid}`;
   expireIdleLocalContext(chatKey, Date.now());
   const userOpenid = String(author.member_openid || "");
-  const userName = String(author.member_nickname || author.username || "");
+  let userName = String(author.member_nickname || author.username || "");
+  if (userOpenid) userName = effectiveGroupNickname(userOpenid, userName);
   const preAnalysis = analyzeMessage(d);
   const content = preAnalysis.displayContent;
   if (

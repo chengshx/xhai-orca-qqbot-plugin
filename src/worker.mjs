@@ -28,6 +28,7 @@ import {
   PAIR_PURPOSES,
   PAIR_PURPOSE_LABEL,
   endPairChallenge,
+  formatWhitelistEntry,
   issuePairChallenge,
   listActivePairChallenges,
   normalizePairCode,
@@ -66,6 +67,8 @@ const DEFAULT_CONFIG = {
   commandOpenids: "",
   messageHandlingMode: "queue",
   sessionIdleTimeoutMinutes: 0,
+  groupReplyMentionMode: "mention",
+  groupMemberNicknames: "",
   wakeKeywords: "小助理,程少的小助理",
   wakeWindowMinutes: 10,
   replyPort: 17890,
@@ -354,6 +357,12 @@ function normalizeConfig(raw) {
       ? String(merged.messageHandlingMode ?? "").trim().toLowerCase()
       : "queue",
     sessionIdleTimeoutMinutes: clampInt(merged.sessionIdleTimeoutMinutes, 0, 1440, 0),
+    groupReplyMentionMode: ["mention", "nickname", "none"].includes(
+      String(merged.groupReplyMentionMode ?? "").trim().toLowerCase(),
+    )
+      ? String(merged.groupReplyMentionMode ?? "").trim().toLowerCase()
+      : "mention",
+    groupMemberNicknames: String(merged.groupMemberNicknames || "").trim(),
     wakeKeywords: String(merged.wakeKeywords ?? "").trim(),
     wakeWindowMinutes: clampInt(merged.wakeWindowMinutes, 0, 1440, 10),
     replyPort: clampInt(merged.replyPort, 1024, 65535, 17890),
@@ -847,6 +856,8 @@ function writeRuntimeFiles(config, secrets) {
     commandOpenids: config.commandOpenids || "",
     messageHandlingMode: config.messageHandlingMode || "queue",
     sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes ?? 0,
+    groupReplyMentionMode: config.groupReplyMentionMode || "mention",
+    groupMemberNicknames: config.groupMemberNicknames || "",
     pairingFile: "pairing.json",
     replyPort: config.replyPort,
     replyToken: secrets.replyToken,
@@ -1595,6 +1606,25 @@ async function handleSave(input) {
   if (hasInput("messageHandlingMode")) {
     const mode = String(input.messageHandlingMode ?? "").trim().toLowerCase();
     if (!["queue", "interrupt"].includes(mode)) inputErrors.push("消息处理方式取值无效");
+  }
+  if (hasInput("groupReplyMentionMode")) {
+    const mode = String(input.groupReplyMentionMode ?? "").trim().toLowerCase();
+    if (!["mention", "nickname", "none"].includes(mode)) inputErrors.push("群聊回复称呼取值无效");
+  }
+  if (hasInput("groupMemberNicknames")) {
+    const entries = parseWhitelistEntries(input.groupMemberNicknames);
+    const errors = entries.filter((e) => e.message);
+    if (errors.length) {
+      inputErrors.push(
+        `群成员昵称映射：${errors
+          .map((e) => `${e.input ? `${String(e.input).slice(0, 40)}（` : ""}${e.message}${e.input ? "）" : ""}`)
+          .join("；")}`,
+      );
+    } else {
+      incoming.groupMemberNicknames = entries
+        .map((e) => formatWhitelistEntry(e.openid, e.nickname))
+        .join("\n");
+    }
   }
   const importedProfiles = [];
   for (const [field, label] of [

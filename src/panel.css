@@ -2265,3 +2265,42 @@ label.check input[type="checkbox"]:focus-visible {
 .recent-row .task-actions {
   margin-top: 6px;
 }
+
+/* 最近消息决策分页 */
+.pager {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+.pager.hidden {
+  display: none !important;
+}
+.pager-info {
+  color: var(--orca-muted-foreground);
+  font-size: 12px;
+  text-align: center;
+  flex: 1 1 auto;
+}
+
+/* 消息决策筛选 */
+.decision-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.decision-filters input[type="search"] {
+  width: 100%;
+}
+.filter-grid {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: 1fr 1fr;
+}
+.filter-grid select,
+.filter-grid button {
+  min-width: 0;
+  width: 100%;
+}

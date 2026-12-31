@@ -15,7 +15,7 @@
               <span class="wordmark-text">Xhai QQBot</span>
               <span class="wordmark-spark" aria-hidden="true">✦</span>
             </h1>
-            <div class="byline">作者 程少 (xhai) · Xhai QQBot <span id="pluginVersion">v0.5.9</span></div>
+            <div class="byline">作者 程少 (xhai) · Xhai QQBot <span id="pluginVersion">v0.5.10</span></div>
           </div>
           <span id="statusBadge" class="badge neutral">加载中…</span>
         </div>
@@ -217,6 +217,18 @@
           <label>
             续聊窗口（分钟，0 = 关闭续聊）
             <input id="wakeWindowMinutes" type="number" min="0" max="1440" />
+          </label>
+          <label>
+            群聊回复称呼
+            <select id="groupReplyMentionMode">
+              <option value="mention">@ 发起人（QQ 原生提醒，默认）</option>
+              <option value="nickname">仅加昵称前缀（@昵称，不触发 QQ 提醒）</option>
+              <option value="none">不加称呼</option>
+            </select>
+          </label>
+          <label>
+            群成员昵称映射（每行 member_openid:昵称；优先于 QQ 群昵称，用于上下文与回复称呼）
+            <textarea id="groupMemberNicknames" rows="2" placeholder="例如：2574F32A70606E1560F5C0F30C167B63:程少" autocomplete="off"></textarea>
           </label>
           <div class="btn-row">
             <button class="btn primary sm" id="saveWhitelistBtn">保存配置</button>
@@ -500,17 +512,53 @@
 
         <section class="card" id="decisionsCard">
           <div class="row space">
-            <strong>最近消息决策</strong>
+            <strong>最近消息决策 <span class="muted" id="decisionCount"></span></strong>
             <div class="row">
               <button class="btn ghost sm" id="refreshDecisionsBtn">刷新</button>
             </div>
           </div>
           <div class="hint">
-            记录最近收到的消息为什么被回复、进入任务队列或被忽略（唤醒来源、引用/@他人判定、任务分流原因），方便排查唤醒规则。
+            记录最近收到的消息为什么被回复、进入任务队列或被忽略（唤醒来源、引用/@他人判定、任务分流原因），方便排查唤醒规则。后端保留最近 100 条，支持按关键字、类型、会话和身份筛选。
+          </div>
+          <div class="decision-filters">
+            <input
+              id="decisionKeyword"
+              type="search"
+              placeholder="搜索内容 / 用户 / 原因 / 命中词 / msg_id"
+              autocomplete="off"
+              aria-label="搜索决策记录"
+            />
+            <div class="filter-grid">
+              <select id="decisionOutcome" aria-label="按类型筛选">
+                <option value="">全部类型</option>
+                <option value="task">进入任务队列</option>
+                <option value="chat">即时通道</option>
+                <option value="duplicate">重复任务</option>
+                <option value="local_command">本地指令</option>
+                <option value="status_query">进度查询</option>
+                <option value="ignored">未处理</option>
+                <option value="pairing">配对码相关</option>
+                <option value="interaction">确认 / 问答</option>
+              </select>
+              <select id="decisionChatType" aria-label="按会话类型筛选">
+                <option value="">全部会话</option>
+                <option value="c2c">私聊</option>
+                <option value="group">群聊</option>
+              </select>
+              <select id="decisionRole" aria-label="按身份筛选">
+                <option value="">全部身份</option>
+                <option value="master">master（主人）</option>
+                <option value="owner">owner（群主）</option>
+                <option value="admin">admin（群管理员）</option>
+                <option value="member">member（普通成员）</option>
+              </select>
+              <button class="btn ghost sm" id="clearDecisionFiltersBtn" type="button">清空筛选</button>
+            </div>
           </div>
           <div id="decisionList" class="blocked-list">
             <div class="blocked-empty">读取中…</div>
           </div>
+          <div id="decisionPager" class="pager hidden"></div>
         </section>
       </section>
 
