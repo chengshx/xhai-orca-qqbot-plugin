@@ -63,6 +63,7 @@ const DEFAULT_CONFIG = {
   commandAccessMode: "open",
   commandOpenids: "",
   messageHandlingMode: "queue",
+  sessionIdleTimeoutMinutes: 0,
   wakeKeywords: "小助理,程少的小助理",
   wakeWindowMinutes: 10,
   replyPort: 17890,
@@ -104,6 +105,7 @@ const RANGE_FIELDS = [
   ["attachmentRetentionDays", 1, 90, "附件保留天数"],
   ["taskProgressNotifyMinutes", 0, 60, "长任务进度提醒（分钟）"],
   ["groupRateLimitPerMinute", 0, 120, "群聊限流（条/分钟）"],
+  ["sessionIdleTimeoutMinutes", 0, 1440, "会话闲置超时（分钟）"],
 ];
 
 const PHRASE_DEFS = [
@@ -348,6 +350,7 @@ function normalizeConfig(raw) {
     messageHandlingMode: ["queue", "interrupt"].includes(String(merged.messageHandlingMode ?? "").trim().toLowerCase())
       ? String(merged.messageHandlingMode ?? "").trim().toLowerCase()
       : "queue",
+    sessionIdleTimeoutMinutes: clampInt(merged.sessionIdleTimeoutMinutes, 0, 1440, 0),
     wakeKeywords: String(merged.wakeKeywords ?? "").trim(),
     wakeWindowMinutes: clampInt(merged.wakeWindowMinutes, 0, 1440, 10),
     replyPort: clampInt(merged.replyPort, 1024, 65535, 17890),
@@ -813,6 +816,7 @@ function writeRuntimeFiles(config, secrets) {
     commandAccessMode: config.commandAccessMode || "open",
     commandOpenids: config.commandOpenids || "",
     messageHandlingMode: config.messageHandlingMode || "queue",
+    sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes ?? 0,
     pairingFile: "pairing.json",
     replyPort: config.replyPort,
     replyToken: secrets.replyToken,

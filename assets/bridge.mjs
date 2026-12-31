@@ -118,6 +118,7 @@ const cfg = {
   attachmentMaxTotalMB: 500,
   attachmentRetentionDays: 7,
   taskProgressNotifyMinutes: 2,
+  sessionIdleTimeoutMinutes: 0,
   adminOpenids: "",
   ownerTitle: "主人",
   groupOverrides: "",
@@ -1180,6 +1181,23 @@ async function tryAnswerPendingAsk(info) {
 }
 
 // ---------- 入站：QQ 事件 -> Orca webhook ----------
+function expireIdleLocalContext(chatKey, now = Date.now()) {
+  const timeoutMinutes = Math.max(0, Number(cfg.sessionIdleTimeoutMinutes) || 0);
+  if (!timeoutMinutes) return false;
+  if (state.activeTasks[chatKey]) return false;
+  const waiting = state.queues[chatKey];
+  if (Array.isArray(waiting) && waiting.length) return false;
+  const list = state.contexts[chatKey];
+  if (!Array.isArray(list) || !list.length) return false;
+  const lastTs = list.reduce((max, m) => Math.max(max, Number(m?.ts) || 0), 0);
+  if (!lastTs || now - lastTs <= timeoutMinutes * 60 * 1000) return false;
+  delete state.contexts[chatKey];
+  if (chatKey.startsWith("group:")) delete state.groupWindows[chatKey.slice(6)];
+  pruneState(now);
+  saveState();
+  log("info", `会话闲置超过 ${timeoutMinutes} 分钟，已清理本地上下文：chat_key=${chatKey}`);
+  return true;
+}
 function commandAccessAllowed(userRole, userOpenid = "") {
   const mode = runtimeCfg.commandAccessMode || "open";
   if (mode === "disabled") return false;
@@ -1294,6 +1312,7 @@ async function handleMessage(chatType, d, opts = {}) {
     log("warn", `事件缺少 msg_id 或 openid，忽略（${chatType}）`);
     return;
   }
+  expireIdleLocalContext(chatKey, receivedAt);
 
   const userName = String(opts.userName ?? d?.author?.member_nickname ?? d?.author?.username ?? "");
   const wakeReason = opts.wakeReason || (chatType === "c2c" ? "direct" : "mention");
@@ -1453,7 +1472,18 @@ async function handleMessage(chatType, d, opts = {}) {
       pruneState(now);
       saveState();
       pushDecision({ ...decisionBase, lane: "local", outcome: "local_command", reason: `固定指令 action=${localCmd.action}` });
-      await handleLocalCommand(localCmd, { chatType, target, chatKey, msgId, userOpenid, userName, userRole, memberRole, receivedAt });
+      await handleLocalCommand(localCmd, {
+        chatType,
+        target,
+        chatKey,
+        msgId,
+        userOpenid,
+        userName,
+        userRole,
+        memberRole,
+        receivedAt,
+        eventTimestamp: d?.timestamp || "",
+      });
       return;
     }
   }
@@ -1610,6 +1640,53 @@ function buildPayload(norm, lane, contextText, queue = null) {
   };
 }
 
+// ---------- C2C 输入状态指示（QQ 仅支持私聊） ----------
+const typingStates = new Map();
+const TYPING_REFRESH_MS = 50000;
+const TYPING_MAX_MS = 5 * 60 * 1000;
+function stopTyping(chatKey) {
+  const entry = typingStates.get(chatKey);
+  if (!entry) return;
+  if (entry.timer) clearInterval(entry.timer);
+  typingStates.delete(chatKey);
+}
+async function sendTypingNotify(target, msgId) {
+  try {
+    await qqApi(
+      "POST",
+      qqMessageApiPath("c2c", target),
+      {
+        msg_type: 6,
+        input_notify: { input_type: 1, input_second: 60 },
+        msg_id: msgId,
+        msg_seq: crypto.randomInt(0, 65536),
+      },
+      { timeoutMs: 5000 },
+    );
+  } catch (e) {
+    log("debug", `发送 C2C 输入状态失败：${e.message}`);
+  }
+}
+function startTyping(chatType, target, msgId, chatKey) {
+  if (chatType !== "c2c" || !target || !msgId) return;
+  stopTyping(chatKey);
+  const startedAt = Date.now();
+  const tick = () => {
+    if (Date.now() - startedAt > TYPING_MAX_MS) {
+      stopTyping(chatKey);
+      return;
+    }
+    void sendTypingNotify(target, msgId);
+  };
+  const timer = setInterval(tick, TYPING_REFRESH_MS);
+  if (timer.unref) timer.unref();
+  typingStates.set(chatKey, { timer, startedAt });
+  tick();
+}
+function stopAllTyping() {
+  for (const key of [...typingStates.keys()]) stopTyping(key);
+}
+
 async function dispatchImmediate(norm, classification) {
   const now = Date.now();
   const contextText = buildContextText(norm.chatKey, { speaker: norm.userName || "" });
@@ -1643,13 +1720,16 @@ async function dispatchImmediate(norm, classification) {
   );
 
   const payload = buildPayload(norm, "chat", contextText);
+  startTyping(norm.chatType, norm.target, norm.msgId, norm.chatKey);
   const result = await forwardToOrca(payload);
   if (!result.ok) {
+    stopTyping(norm.chatKey);
     log("error", `转发 Orca webhook 失败：${result.error}（msg_id=${norm.msgId}）`);
     return;
   }
   state.seen[norm.msgId] = Date.now();
   if (result.status === "ignored") {
+    stopTyping(norm.chatKey);
     if (ctxBefore && ctxBefore.length) state.contexts[norm.chatKey] = ctxBefore;
     else delete state.contexts[norm.chatKey];
     delete state.pending[norm.msgId];
@@ -2384,14 +2464,22 @@ async function handleLocalCommand(match, info) {
     return;
   }
   if (match.action === "ping") {
-    const latency = Math.max(0, Date.now() - (Number(info.receivedAt) || Date.now()));
-    await sendCommandReply(
-      chatType,
-      target,
-      msgId,
-      `🏓 pong（本地处理 ${latency}ms，QQ 网关${wsConnected ? "已连接" : "未连接"}）`,
-      mentionOpts,
-    );
+    const now = Date.now();
+    const receivedAt = Number(info.receivedAt) || now;
+    const pluginProcess = Math.max(0, now - receivedAt);
+    const eventTime = info.eventTimestamp ? new Date(info.eventTimestamp).getTime() : NaN;
+    const lines = ["🏓 pong！"];
+    if (Number.isFinite(eventTime)) {
+      const total = Math.max(0, now - eventTime);
+      const network = Math.max(0, receivedAt - eventTime);
+      lines.push(`⏱ 延迟: ${total}ms`);
+      lines.push(`  ├ 网络传输: ${network}ms`);
+      lines.push(`  └ 插件处理: ${pluginProcess}ms`);
+    } else {
+      lines.push(`⏱ 本地处理: ${pluginProcess}ms`);
+    }
+    lines.push(`QQ 网关：${wsConnected ? "已连接" : "未连接"}`);
+    await sendCommandReply(chatType, target, msgId, lines.join("\n"), mentionOpts);
     return;
   }
   if (match.action === "version") {
@@ -2401,7 +2489,9 @@ async function handleLocalCommand(match, info) {
   if (match.action === "status") {
     const active = state.activeTasks[chatKey];
     const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey].length : 0;
-    const contextCount = Array.isArray(state.contexts[chatKey]) ? state.contexts[chatKey].length : 0;
+    const ctxList = Array.isArray(state.contexts[chatKey]) ? state.contexts[chatKey] : [];
+    const contextCount = ctxList.length;
+    const lastActivityTs = ctxList.reduce((max, m) => Math.max(max, Number(m?.ts) || 0), 0);
     const groupId = chatType === "group" ? target : "";
     const keywords = effectiveWakeKeywords(chatType, groupId);
     const winMinutes = effectiveWakeWindowMinutes(chatType, groupId);
@@ -2413,7 +2503,7 @@ async function handleLocalCommand(match, info) {
         "📊 会话状态",
         `会话：${chatType === "c2c" ? "私聊" : "群聊"}（${shortId(target)}）`,
         `进行中任务：${active?.task ? 1 : 0} 条 / 排队：${waiting} 条`,
-        `上下文消息：${contextCount} 条`,
+        `上下文消息：${contextCount} 条${lastActivityTs ? `（最近活动 ${formatRelativeTime(lastActivityTs)}）` : ""}`,
         `唤醒词：${keywords.length ? keywords.join("、") : "无"}`,
         `续聊窗口：${winMinutes} 分钟`,
         `访问模式：私聊 ${runtimeCfg.c2cAccessMode} / 群 ${runtimeCfg.groupAccessMode}`,
@@ -2601,6 +2691,7 @@ async function interruptActiveTask(chatKey) {
     return false;
   }
   if (task.msgId) state.cancelled[task.msgId] = Date.now();
+  stopTyping(chatKey);
   clearTaskPoll(chatKey);
   delete state.activeTasks[chatKey];
   if (task.msgId) {
@@ -2865,6 +2956,7 @@ async function dispatchNext(chatKey) {
   pruneState();
   saveState();
   log("info", `开始处理排队任务：msg_id=${task.msgId} chat_key=${chatKey}`);
+  startTyping(task.chatType, task.target, task.msgId, chatKey);
   const result = await forwardToOrca(payload);
   if (!result.ok) {
     log("error", `转发排队任务失败：${result.error}（msg_id=${task.msgId}）`);
@@ -2891,6 +2983,7 @@ async function dispatchNext(chatKey) {
 }
 
 async function finishTask(chatKey, status) {
+  stopTyping(chatKey);
   const active = state.activeTasks[chatKey];
   if (!active) {
     await dispatchNext(chatKey);
@@ -3022,6 +3115,7 @@ async function handleGroupFullMessage(d) {
   const author = d?.author || {};
   if (author.bot === true) return;
   const chatKey = `group:${groupOpenid}`;
+  expireIdleLocalContext(chatKey, Date.now());
   const userOpenid = String(author.member_openid || "");
   const userName = String(author.member_nickname || author.username || "");
   const preAnalysis = analyzeMessage(d);
@@ -3236,6 +3330,7 @@ async function handleGroupFullMessage(d) {
         userRole,
         memberRole,
         receivedAt: now,
+        eventTimestamp: d?.timestamp || "",
       });
       return;
     }
@@ -3518,6 +3613,8 @@ async function handleReply(body) {
   ]
     .filter(Boolean)
     .join("\n");
+  // 收到回复后停止该会话的 C2C 输入状态提醒
+  stopTyping(chatKey);
   const ctxList = state.contexts[chatKey] || [];
   ctxList.push({ role: "assistant", text: truncate(contextEntry || "(已回复)", 1000), ts: Date.now() });
   state.contexts[chatKey] = ctxList.slice(-40);
@@ -4343,6 +4440,7 @@ function shutdown() {
   shuttingDown = true;
   log("info", "收到退出信号，正在停止桥接");
   cancelAllPendingAsks("shutdown");
+  stopAllTyping();
   clearHeartbeat();
   if (reconnectTimer) clearTimeout(reconnectTimer);
   try {
