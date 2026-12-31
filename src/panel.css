@@ -2182,3 +2182,86 @@ label.check input[type="checkbox"]:focus-visible {
   color: var(--orca-muted-foreground);
   text-decoration: line-through;
 }
+
+/* 健康自检 */
+.diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.diag-row {
+  align-items: flex-start;
+  display: flex;
+  gap: 8px;
+}
+.diag-row .diag-label {
+  flex: 0 0 auto;
+  font-weight: 600;
+  min-width: 120px;
+}
+.diag-row .diag-detail {
+  color: var(--orca-muted-foreground);
+  flex: 1 1 auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.diag-summary {
+  margin-top: 8px;
+}
+
+/* 白名单成员列表 */
+.member-head {
+  margin-top: 16px;
+}
+.member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.member-row {
+  align-items: center;
+  background: var(--orca-muted);
+  border: 1px solid var(--orca-border);
+  border-radius: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+}
+.member-name {
+  font-weight: 600;
+}
+.member-id {
+  color: var(--orca-muted-foreground);
+  flex: 1 1 180px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.member-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.member-edit-input {
+  flex: 1 1 160px;
+  min-width: 120px;
+}
+
+/* 面板任务操作 */
+.task-actions,
+.recent-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.recent-actions {
+  justify-content: flex-start;
+  margin: 0 0 8px;
+}
+.recent-row .task-actions {
+  margin-top: 6px;
+}

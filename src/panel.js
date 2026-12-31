@@ -224,13 +224,170 @@ function syncBotOptions(selected) {
   if (wanted) sel.value = wanted;
 }
 
+function renderDiagnostics(res) {
+  const list = $("diagnosticsList");
+  const hint = $("diagnosticsHint");
+  if (!list) return;
+  list.replaceChildren();
+  const checks = Array.isArray(res?.checks) ? res.checks : [];
+  if (!checks.length) {
+    if (hint) hint.textContent = res?.error || "没有自检结果";
+    return;
+  }
+  for (const check of checks) {
+    const row = el("div", "diag-row");
+    const status = check.status === "ok" ? "success" : check.status === "warn" ? "warning" : "danger";
+    const badgeText = check.status === "ok" ? "正常" : check.status === "warn" ? "注意" : "异常";
+    row.append(el("span", `badge ${status}`, badgeText));
+    row.append(el("span", "diag-label", check.label || check.id || ""));
+    const detail = el("span", "diag-detail", check.detail || "");
+    detail.title = check.detail || "";
+    row.append(detail);
+    list.append(row);
+  }
+  const s = res.summary || {};
+  if (hint) {
+    hint.textContent = `自检完成：正常 ${s.ok || 0} 项，注意 ${s.warn || 0} 项，异常 ${s.error || 0} 项`;
+    hint.className = s.error ? "hint error" : s.warn ? "hint warn" : "hint ok";
+  }
+}
+
+async function runDiagnostics() {
+  const btn = $("runDiagnosticsBtn");
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+  }
+  try {
+    const res = await req("xhai.diagnostics.run", {});
+    if (res.ok) {
+      renderDiagnostics(res);
+      const s = res.summary || {};
+      showToast(
+        s.error ? `自检发现 ${s.error} 项异常` : s.warn ? `自检完成，${s.warn} 项需注意` : "自检全部正常",
+        s.error ? "error" : s.warn ? "info" : "ok",
+      );
+    } else {
+      showToast(res.error || "自检失败", "error");
+    }
+    return res;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("is-loading");
+    }
+  }
+}
+
 function bindIsActive(phase) {
   return phase === "starting" || phase === "waiting" || phase === "saving";
+}
+
+let currentMembers = [];
+let editingMemberOpenid = "";
+let lastMemberSignature = "";
+
+function renderMembers(members) {
+  const list = $("memberList");
+  if (!list) return;
+  const arr = Array.isArray(members) ? members : [];
+  const signature = JSON.stringify(arr);
+  if (signature === lastMemberSignature) return;
+  lastMemberSignature = signature;
+  currentMembers = arr;
+  const count = $("memberCount");
+  if (count) count.textContent = `共 ${arr.length} 条`;
+  list.replaceChildren();
+  if (!arr.length) {
+    list.appendChild(el("div", "muted small", "白名单为空；可手动填写上面的文本框、用配对码认领，或从拦截会话加入。"));
+    return;
+  }
+  for (const member of arr) {
+    const row = el("div", "member-row");
+    row.dataset.openid = member.openid || "";
+    row.appendChild(el("span", "badge neutral", member.listLabel || member.purpose || "名单"));
+    if (editingMemberOpenid === member.openid) {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "member-edit-input";
+      input.value = member.nickname || "";
+      input.maxLength = 80;
+      input.placeholder = "输入昵称（最多 80 字）";
+      const actions = el("div", "member-actions");
+      const saveBtn = el("button", "btn primary sm", "保存");
+      saveBtn.type = "button";
+      const cancelBtn = el("button", "btn ghost sm", "取消");
+      cancelBtn.type = "button";
+      const finish = async (save) => {
+        if (!save) {
+          editingMemberOpenid = "";
+          lastMemberSignature = "";
+          renderMembers(currentMembers);
+          return;
+        }
+        const res = await req("xhai.whitelist.rename", { openid: member.openid, nickname: input.value.trim() });
+        editingMemberOpenid = "";
+        if (res.ok) {
+          applyStatus(res, { quiet: true });
+          showToast(res.message || "昵称已更新", "ok");
+        } else {
+          showToast(res.error || "改名失败", "error");
+          lastMemberSignature = "";
+          renderMembers(currentMembers);
+        }
+      };
+      saveBtn.addEventListener("click", () => void finish(true));
+      cancelBtn.addEventListener("click", () => void finish(false));
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void finish(true);
+        } else if (ev.key === "Escape") {
+          void finish(false);
+        }
+      });
+      actions.append(saveBtn, cancelBtn);
+      row.append(input, actions);
+      list.appendChild(row);
+      setTimeout(() => input.focus(), 0);
+      continue;
+    }
+    row.appendChild(el("span", "member-name", member.nickname || "（未命名）"));
+    const idEl = el("span", "member-id", member.openid || "");
+    idEl.title = member.openid || "";
+    row.appendChild(idEl);
+    const actions = el("div", "member-actions");
+    const renameBtn = el("button", "btn ghost sm", "改名");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => {
+      editingMemberOpenid = member.openid;
+      lastMemberSignature = "";
+      renderMembers(currentMembers);
+    });
+    const removeBtn = el("button", "btn ghost sm", "移除");
+    removeBtn.type = "button";
+    removeBtn.addEventListener("click", async () => {
+      if (removeBtn.disabled) return;
+      removeBtn.disabled = true;
+      const res = await req("xhai.whitelist.remove", { openid: member.openid, purpose: member.purpose });
+      if (res.ok) {
+        applyStatus(res, { quiet: true });
+        showToast(res.warning ? `${res.message}；${res.warning}` : res.message || "已移除", res.warning ? "info" : "ok");
+      } else {
+        showToast(res.error || "移除失败", "error");
+        removeBtn.disabled = false;
+      }
+    });
+    actions.append(renameBtn, removeBtn);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
 }
 
 function renderPairing(pairing) {
   const list = $("pairingList");
   if (!list) return;
+  renderMembers(pairing?.members);
   const challenges = Array.isArray(pairing?.challenges) ? pairing.challenges : [];
   list.replaceChildren();
   if (!challenges.length) {
@@ -721,6 +878,25 @@ function renderTaskCard(task, category) {
   const idRow = el("div", "task-id", `会话 ${task.chatIdShort || "—"} · 消息 ${shortText(task.msgId, 4, 4)}`);
   if (task.orcaState) idRow.title = `Orca 状态：${task.orcaState}`;
   card.append(idRow);
+
+  const actions = el("div", "task-actions");
+  const cancelBtn = el("button", "btn ghost sm", "取消任务");
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (cancelBtn.disabled) return;
+    cancelBtn.disabled = true;
+    const res = await req("xhai.tasks.cancel", { chatKey: task.chatKey || "", msgId: task.msgId || "" });
+    if (res.ok) {
+      showToast(res.scope === "active" ? "已取消进行中任务" : "已取消排队任务", "ok");
+      await refreshTasks({ quiet: true });
+    } else {
+      showToast(res.error || "取消任务失败", "error");
+      cancelBtn.disabled = false;
+    }
+  });
+  actions.append(cancelBtn);
+  card.append(actions);
   return card;
 }
 
@@ -737,6 +913,26 @@ function renderRecentRow(record) {
   const content = el("div", "recent-content", record.content || "（无文本内容）");
   content.title = record.content || "";
   row.append(content);
+  const retryable = new Set(["failed", "timeout", "missed", "refused", "unverifiable", "unavailable", "cancelled"]);
+  if (retryable.has(String(record.status || ""))) {
+    const actions = el("div", "task-actions");
+    const retryBtn = el("button", "btn ghost sm", "重试");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", async () => {
+      if (retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      const res = await req("xhai.tasks.retry", { chatKey: record.chatKey || "", msgId: record.msgId || "" });
+      if (res.ok) {
+        showToast("已重新加入任务队列", "ok");
+        await refreshTasks({ quiet: true });
+      } else {
+        showToast(res.error || "重试失败", "error");
+        retryBtn.disabled = false;
+      }
+    });
+    actions.append(retryBtn);
+    row.append(actions);
+  }
   return row;
 }
 
@@ -1067,6 +1263,18 @@ function createCommandRow(cmd, { open = false } = {}) {
   action.value = cmd.action || "text";
   body.append(fieldLabel("动作类型", action));
 
+  const permission = document.createElement("select");
+  permission.dataset.field = "permission";
+  const permAll = document.createElement("option");
+  permAll.value = "all";
+  permAll.textContent = "所有可用用户";
+  const permAdmin = document.createElement("option");
+  permAdmin.value = "admin";
+  permAdmin.textContent = "仅管理员（主人/群主/群管理员）";
+  permission.append(permAll, permAdmin);
+  permission.value = cmd.permission === "admin" ? "admin" : "all";
+  body.append(fieldLabel("谁可以使用这条指令", permission));
+
   const desc = document.createElement("input");
   desc.type = "text";
   desc.value = cmd.description || "";
@@ -1088,7 +1296,10 @@ function createCommandRow(cmd, { open = false } = {}) {
   const updateSummary = () => {
     const trig = trigger.value.trim();
     const actionLabel = action.options[action.selectedIndex]?.textContent || action.value;
-    summaryEl.textContent = trig ? `${trig} · ${actionLabel}` : `（未填写触发词） · ${actionLabel}`;
+    const permLabel = permission.value === "admin" ? "仅管理员" : "";
+    summaryEl.textContent = trig
+      ? `${trig} · ${actionLabel}${permLabel ? ` · ${permLabel}` : ""}`
+      : `（未填写触发词） · ${actionLabel}${permLabel ? ` · ${permLabel}` : ""}`;
     summaryEl.title = summaryEl.textContent;
     card.classList.toggle("is-disabled", !enable.checked);
   };
@@ -1102,6 +1313,7 @@ function createCommandRow(cmd, { open = false } = {}) {
     updateVisibility();
     updateSummary();
   });
+  permission.addEventListener("change", updateSummary);
   enable.addEventListener("change", updateSummary);
   head.addEventListener("click", (event) => {
     if (event.target.closest("button, label, input")) return;
@@ -1150,6 +1362,7 @@ function collectCommands() {
       trigger: (get("trigger")?.value || "").trim(),
       action: get("action")?.value || "text",
       description: (get("description")?.value || "").trim(),
+      permission: get("permission")?.value === "admin" ? "admin" : "all",
       replies: repliesEl
         ? repliesEl.value
             .split(/\r?\n/)
@@ -1345,6 +1558,9 @@ async function init() {
     /* 忽略读取失败 */
   }
 
+  wire("runDiagnosticsBtn", async () => {
+    await runDiagnostics();
+  });
   wire("refreshBtn", async () => {
     await refreshStatus();
     await refreshLogs();
@@ -1354,6 +1570,15 @@ async function init() {
   wire("refreshTasksBtn", async () => {
     const res = await refreshTasks();
     if (res && res.ok !== false) showToast("任务队列已刷新", "info");
+  });
+  wire("clearRecentBtn", async () => {
+    const res = await req("xhai.tasks.clearRecent", {});
+    if (res.ok) {
+      showToast("已清空最近完成记录", "info");
+      await refreshTasks({ quiet: true });
+    } else {
+      showToast(res.error || "清空记录失败", "error");
+    }
   });
   wire("refreshBlockedBtn", async () => {
     const res = await refreshBlocked();

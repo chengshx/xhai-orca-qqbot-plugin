@@ -172,6 +172,23 @@ test("固定指令白名单配对码、成员昵称保存与白名单文本解�
   assert.ok(csv.includes(`"'=HYPERLINK(""x"")"`));
 });
 
+test("运行时指令保留单条指令权限字段", () => {
+  const b64 = (v) => Buffer.from(JSON.stringify(v), "utf8").toString("base64");
+  const prompt = [
+    "[qqbot-config]",
+    "wakeKeywords=小助理",
+    `commandsBase64=${b64([
+      { trigger: "重置对话,new", action: "reset", enabled: true, permission: "admin" },
+      { trigger: "帮助", action: "help", enabled: true },
+    ])}`,
+    "[/qqbot-config]",
+  ].join("\n");
+  const cfg = runtimeCfgFromPrompt(prompt, {});
+  assert.equal(cfg.commands[0].permission, "admin");
+  assert.equal(cfg.commands[1].permission, "all");
+  assert.equal(cfg.commands[0].action, "reset");
+});
+
 test("运行时配置解析访问模式、指令权限、消息处理方式与配对相关列表", () => {
   const b64 = (v) => Buffer.from(JSON.stringify(v), "utf8").toString("base64");
   const prompt = [

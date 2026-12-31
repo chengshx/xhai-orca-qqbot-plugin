@@ -78,6 +78,18 @@
           </div>
         </section>
 
+        <section class="card" id="diagnosticsCard">
+          <div class="row space">
+            <div>
+              <h2>健康自检</h2>
+              <div class="muted small">检查 Node 运行时、运行时脚本、自动化 prompt、访问配置与连接状态。</div>
+            </div>
+            <button class="btn sm" id="runDiagnosticsBtn">运行自检</button>
+          </div>
+          <div id="diagnosticsHint" class="muted small">点击「运行自检」查看当前状态。</div>
+          <div id="diagnosticsList" class="diag-list"></div>
+        </section>
+
         <details class="card guide" open>
           <summary>快速开始（4 步）</summary>
           <ol class="steps">
@@ -227,6 +239,13 @@
           </div>
           <div id="pairingList" class="pairing-list">
             <div class="muted small">暂无进行中的配对码</div>
+          </div>
+          <div class="row space member-head">
+            <strong>白名单成员</strong>
+            <span class="muted small" id="memberCount"></span>
+          </div>
+          <div id="memberList" class="member-list">
+            <div class="muted small">读取中…</div>
           </div>
         </section>
 
@@ -442,6 +461,9 @@
 
         <details class="card" id="recentCard">
           <summary>最近完成 <span class="muted" id="recentCount">0</span></summary>
+          <div class="btn-row recent-actions">
+            <button class="btn ghost sm" id="clearRecentBtn" title="清空最近完成记录（不影响当前任务）">清空记录</button>
+          </div>
           <div id="recentList" class="recent-list"></div>
         </details>
       </section>

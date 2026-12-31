@@ -40,7 +40,9 @@ import {
   upsertMemberProfile,
   validatePairClaim,
 } from "../assets/pairing.mjs";
-import { mergeBuiltinAliases } from "../assets/runtime-config.mjs";
+import { mergeBuiltinAliases, parsePromptConfig } from "../assets/runtime-config.mjs";
+
+const PROMPT_VERSION = "2026-12-31.2";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_VERSION = (() => {
@@ -215,6 +217,7 @@ function normalizeCommands(raw) {
       replies,
       description: String(item.description ?? "").trim().slice(0, 80),
       enabled: item.enabled !== false,
+      permission: item.permission === "admin" ? "admin" : "all",
     });
   }
   return out;
@@ -695,6 +698,7 @@ function buildAutomationPrompt(config) {
 同一个 msg_id 只调用一次回复脚本，长消息拆分由连接器自动处理。任务由连接器排队调度，不要自己再发「收到」回执。
 
 [qqbot-config]
+promptVersion=${PROMPT_VERSION}
 wakeKeywords=${keywords}
 wakeWindowMinutes=${config.wakeWindowMinutes}
 c2cAccessMode=${normalizeAccessMode(config.c2cAccessMode, "allowlist")}
@@ -732,6 +736,32 @@ function buildOnRule(config) {
     `webhook.call where="body.source = qq" where="body.chat_key in ${values}" ` +
     `pick=body.chat_type,body.chat_key,body.user_openid,body.group_openid,body.user_name,body.user_role,body.wake_reason,body.lane,body.msg_id,body.content,body.context,body.queue_state`
   );
+}
+
+async function ensurePromptSynced(config) {
+  if (!config?.automationId) return { ok: false, skipped: true, reason: "没有配置自动化" };
+  let data;
+  try {
+    data = await runOrca(config, ["automations", "show", config.automationId, "--json"]);
+  } catch (e) {
+    return { ok: false, reason: `读取自动化失败：${e.message}` };
+  }
+  const automation = data?.result?.automation || data?.automation || {};
+  const prompt = String(automation.prompt || "");
+  const map = parsePromptConfig(prompt);
+  // 没有 [qqbot-config] 块说明 prompt 被用户完全改写，不自动覆盖
+  if (!map) return { ok: false, skipped: true, reason: "prompt 中没有 [qqbot-config] 块，未自动覆盖" };
+  const current = String(map.promptVersion || "");
+  if (current === PROMPT_VERSION) return { ok: true, synced: false, version: current };
+  if (!config.botName) return { ok: false, reason: "缺少目标 Orca 机器人名称，无法同步 prompt" };
+  try {
+    await syncAutomation(config, { createIfMissing: false });
+    wlog(`检测到自动化 prompt 版本过期（${current || "旧版"} -> ${PROMPT_VERSION}），已自动同步`);
+    return { ok: true, synced: true, version: PROMPT_VERSION };
+  } catch (e) {
+    wlog(`自动同步 prompt 失败：${e.message}`);
+    return { ok: false, reason: e.message };
+  }
 }
 
 async function syncAutomation(config, { createIfMissing = false } = {}) {
@@ -1121,6 +1151,49 @@ async function handleTasksList() {
   }
 }
 
+async function bridgePost(pathname, body = {}) {
+  const { config, secrets } = await readBundle();
+  if (!isConfigured(config, secrets)) return { ok: false, error: "请先完成配置" };
+  try {
+    const res = await fetch(`http://127.0.0.1:${config.replyPort}${pathname}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secrets.replyToken}`,
+      },
+      body: JSON.stringify(body || {}),
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      /* ignore */
+    }
+    if (res.status === 401) return { ok: false, error: "连接器令牌不一致，请重启连接器" };
+    if (!res.ok || !data?.ok) return { ok: false, error: data?.error || `操作失败（HTTP ${res.status}）` };
+    return data;
+  } catch (e) {
+    return { ok: false, error: bridgeChild ? `无法连接连接器：${e.message}` : "连接器未运行" };
+  }
+}
+async function handleTaskCancel(input) {
+  return await bridgePost("/tasks/cancel", {
+    chat_key: asString(input?.chatKey).trim(),
+    msg_id: asString(input?.msgId).trim(),
+  });
+}
+async function handleTaskRetry(input) {
+  return await bridgePost("/tasks/retry", {
+    chat_key: asString(input?.chatKey).trim(),
+    msg_id: asString(input?.msgId).trim(),
+  });
+}
+async function handleTasksClearRecent() {
+  return await bridgePost("/tasks/clear-recent", {});
+}
+
 function emptyBlockedPayload(reason) {
   return {
     ok: true,
@@ -1271,6 +1344,167 @@ async function handleWhitelistExport() {
   pushList(config.allowedGroups, PAIR_PURPOSE_LABEL["allow-group"]);
   pushList(config.commandOpenids, PAIR_PURPOSE_LABEL.command);
   return { ok: true, csv: toWhitelistCsv(rows), count: rows.length };
+}
+
+async function handleWhitelistRename(input) {
+  const openid = String(input?.openid || "").trim();
+  const nickname = String(input?.nickname || "").trim().slice(0, 80);
+  if (!openid) return { ok: false, error: "缺少 openid" };
+  const { config, secrets } = await readBundle();
+  const state = await readPairingState();
+  const members = buildWhitelistMembers(config, state);
+  if (!members.some((m) => m.openid === openid)) return { ok: false, error: "该 openid 不在当前白名单中" };
+  const nextState = upsertMemberProfile(state, openid, { nickname, claimedAt: Date.now() });
+  await savePairingState(nextState);
+  wlog(`已修改白名单成员昵称：${openid.slice(0, 8)}… -> ${nickname || "（空）"}`);
+  const status = await buildStatusPayload({ config, secrets });
+  return { ...status, ok: true, message: nickname ? `已更新昵称为「${nickname}」` : "已清空昵称" };
+}
+async function handleWhitelistRemove(input) {
+  const openid = String(input?.openid || "").trim();
+  const purpose = String(input?.purpose || "").trim();
+  if (!openid) return { ok: false, error: "缺少 openid" };
+  if (!PAIR_PURPOSES.includes(purpose)) return { ok: false, error: "无效的名单类型" };
+  const { config: current, secrets } = await readBundle();
+  const field = pairingPurposeField(purpose);
+  if (!field) return { ok: false, error: "无效的名单类型" };
+  const ids = splitIds(current[field] || "");
+  if (!ids.includes(openid)) return { ok: false, error: "该成员不在这个名单中" };
+  const next = normalizeConfig({ ...current, [field]: ids.filter((id) => id !== openid).join("\n") });
+  await saveConfig(next);
+  let pairState = await readPairingState();
+  const revoked = revokePairIdentity(pairState, purpose, openid);
+  if (revoked.changed) await savePairingState(revoked.state);
+  let warning = "";
+  let synced = false;
+  if (next.automationId) {
+    try {
+      await syncAutomation(next, { createIfMissing: false });
+      synced = true;
+    } catch (e) {
+      warning = `已移出名单，但同步「QQ 消息」自动化失败：${e.message}`;
+      wlog(warning);
+    }
+  }
+  await writeRuntimeFiles(next, secrets);
+  if (synced) await refreshBridgeConfig(next, secrets);
+  await monitorOnce();
+  const status = await buildStatusPayload({ config: next, secrets });
+  return {
+    ...status,
+    ok: true,
+    message: `已从${PAIR_PURPOSE_LABEL[purpose] || purpose}移出`,
+    warning,
+  };
+}
+
+async function handleDiagnosticsRun() {
+  const { config, secrets } = await readBundle();
+  const checks = [];
+  const add = (id, label, status, detail = "") => checks.push({ id, label, status, detail: detail || "" });
+  add("version", "插件版本", "ok", `Xhai QQBot v${PLUGIN_VERSION || "unknown"}`);
+
+  const nodeExe = findNodeExe();
+  if (nodeExe) add("node", "Node 运行时", "ok", nodeExe);
+  else {
+    const orcaApp = findOrcaAppExe();
+    if (orcaApp) add("node", "Node 运行时", "warn", `未找到独立 Node 22+，将使用 ${orcaApp}（ELECTRON_RUN_AS_NODE）`);
+    else add("node", "Node 运行时", "error", "未找到可用 Node 运行时");
+  }
+
+  const missing = missingSetup(config, secrets);
+  if (missing.length) add("setup", "基础配置", "warn", `还缺：${missing.join("、")}`);
+  else add("setup", "基础配置", "ok", "配置完整");
+
+  const scriptChecks = [
+    ["reply.mjs", path.join(PLUGIN_ROOT, "assets", "reply.mjs"), replyScriptPath()],
+    ["ask.mjs", path.join(PLUGIN_ROOT, "assets", "ask.mjs"), askScriptPath()],
+    ["send.mjs", path.join(PLUGIN_ROOT, "assets", "send.mjs"), sendScriptPath()],
+  ];
+  for (const [name, src, dst] of scriptChecks) {
+    try {
+      if (!fs.existsSync(src)) {
+        add(`script_${name}`, `运行时脚本 ${name}`, "error", "插件源文件缺失");
+      } else if (!fs.existsSync(dst)) {
+        add(`script_${name}`, `运行时脚本 ${name}`, "warn", "数据目录缺少该脚本（保存配置会重新写入）");
+      } else {
+        const same = fs.readFileSync(src).equals(fs.readFileSync(dst));
+        add(`script_${name}`, `运行时脚本 ${name}`, same ? "ok" : "warn", same ? dst : "与插件版本不一致（保存配置会更新）");
+      }
+    } catch (e) {
+      add(`script_${name}`, `运行时脚本 ${name}`, "warn", `检查失败：${e.message}`);
+    }
+  }
+
+  const c2cMode = normalizeAccessMode(config.c2cAccessMode, "allowlist");
+  const groupMode = normalizeAccessMode(config.groupAccessMode, "allowlist");
+  const accessDetail = `私聊=${c2cMode}/${splitIds(config.allowedC2C).length} 群=${groupMode}/${splitIds(config.allowedGroups).length} 指令=${config.commandAccessMode || "open"} 消息=${config.messageHandlingMode || "queue"}`;
+  const allowlistEmpty =
+    (c2cMode === "allowlist" && !splitIds(config.allowedC2C).length) ||
+    (groupMode === "allowlist" && !splitIds(config.allowedGroups).length);
+  add("access", "访问控制", allowlistEmpty ? "warn" : "ok", allowlistEmpty ? `${accessDetail}（有白名单模式但名单为空）` : accessDetail);
+
+  try {
+    const pairingState = await readPairingState();
+    const activePairs = listActivePairChallenges(pairingState, Date.now()).length;
+    add(
+      "pairing",
+      "配对码与成员资料",
+      fs.existsSync(pairingStatePath()) ? "ok" : "warn",
+      `${activePairs} 个进行中的配对码，${Object.keys(pairingState.profiles || {}).length} 份成员昵称`,
+    );
+  } catch (e) {
+    add("pairing", "配对码与成员资料", "warn", `读取失败：${e.message}`);
+  }
+
+  if (!config.automationId) {
+    add("automation", "Orca 自动化", "warn", "尚未创建「QQ 消息」自动化");
+  } else {
+    try {
+      const data = await runOrca(config, ["automations", "show", config.automationId, "--json"]);
+      const automation = data?.result?.automation || data?.automation || {};
+      const map = parsePromptConfig(automation.prompt || "");
+      if (!map) {
+        add("automation", "Orca 自动化", "warn", "prompt 中缺少 [qqbot-config] 块（可能被手动改过）");
+      } else if (String(map.promptVersion || "") !== PROMPT_VERSION) {
+        add(
+          "automation",
+          "Orca 自动化",
+          "warn",
+          `prompt 版本过期（${map.promptVersion || "旧版"}，当前 ${PROMPT_VERSION}），保存配置可同步`,
+        );
+      } else {
+        add("automation", "Orca 自动化", "ok", `prompt 已同步（版本 ${PROMPT_VERSION}）`);
+      }
+    } catch (e) {
+      add("automation", "Orca 自动化", "error", `读取失败：${e.message}`);
+    }
+  }
+
+  const health = await readHealth(config);
+  if (health?.ws_connected) {
+    add(
+      "bridge",
+      "连接器与 QQ 网关",
+      "ok",
+      `已连接${health.bot_username ? `：${health.bot_username}` : ""}，本地端口 ${config.replyPort}`,
+    );
+  } else if (bridgeChild || health) {
+    add("bridge", "连接器与 QQ 网关", "warn", `桥接运行中但 QQ 网关未连接（端口 ${config.replyPort}）`);
+  } else {
+    add("bridge", "连接器与 QQ 网关", "error", "桥接未运行");
+  }
+
+  if (secrets.webhookUrl) add("webhook", "Webhook URL", "ok", "已配置（可用「测试 Webhook」验证连通性）");
+  else add("webhook", "Webhook URL", "warn", "未配置");
+
+  add("dataDir", "数据目录", "ok", dataDir());
+  const summary = {
+    ok: checks.filter((c) => c.status === "ok").length,
+    warn: checks.filter((c) => c.status === "warn").length,
+    error: checks.filter((c) => c.status === "error").length,
+  };
+  return { ok: true, generatedAt: Date.now(), checks, summary };
 }
 
 async function handlePersonalizeSave(input) {
@@ -1569,6 +1803,36 @@ function pairingPurposeList(config, purpose) {
   const field = pairingPurposeField(purpose);
   return field ? splitIds(config[field] || "") : [];
 }
+function profileForMember(state, openid) {
+  const direct = state?.profiles?.[openid];
+  if (direct && direct.nickname) return direct;
+  const challenges = Array.isArray(state?.challenges) ? state.challenges : [];
+  for (const challenge of challenges) {
+    const claims = Array.isArray(challenge.claims) ? challenge.claims : [];
+    for (let i = claims.length - 1; i >= 0; i--) {
+      if (claims[i]?.openid === openid && claims[i]?.nickname) return claims[i];
+    }
+  }
+  return direct || {};
+}
+function buildWhitelistMembers(config, state) {
+  const members = [];
+  const push = (ids, purpose, listLabel) => {
+    for (const id of splitIds(ids)) {
+      const profile = profileForMember(state, id);
+      members.push({
+        openid: id,
+        nickname: String(profile?.nickname || ""),
+        purpose,
+        listLabel,
+      });
+    }
+  };
+  push(config.allowedC2C, "allow-c2c", PAIR_PURPOSE_LABEL["allow-c2c"]);
+  push(config.allowedGroups, "allow-group", PAIR_PURPOSE_LABEL["allow-group"]);
+  push(config.commandOpenids, "command", PAIR_PURPOSE_LABEL.command);
+  return members;
+}
 async function buildPairingPayload(config) {
   try {
     const state = await readPairingState();
@@ -1590,10 +1854,10 @@ async function buildPairingPayload(config) {
         })),
       };
     });
-    return { challenges: active };
+    return { challenges: active, members: buildWhitelistMembers(config, state) };
   } catch (e) {
     wlog(`读取配对码状态失败：${e.message}`);
-    return { challenges: [] };
+    return { challenges: [], members: [] };
   }
 }
 async function handlePairingIssue(input) {
@@ -2041,13 +2305,19 @@ export default async function activate(orca) {
   orca.panels.handle("xhai.bridge.restart", wrap(handleBridgeRestart));
   orca.panels.handle("xhai.logs.get", wrap(async () => logsPayload()));
   orca.panels.handle("xhai.tasks.list", wrap(handleTasksList));
+  orca.panels.handle("xhai.tasks.cancel", wrap(handleTaskCancel));
+  orca.panels.handle("xhai.tasks.retry", wrap(handleTaskRetry));
+  orca.panels.handle("xhai.tasks.clearRecent", wrap(handleTasksClearRecent));
   orca.panels.handle("xhai.blocked.list", wrap(handleBlockedList));
   orca.panels.handle("xhai.decisions.list", wrap(handleDecisionsList));
   orca.panels.handle("xhai.whitelist.add", wrap(handleWhitelistAdd));
   orca.panels.handle("xhai.whitelist.export", wrap(handleWhitelistExport));
+  orca.panels.handle("xhai.whitelist.rename", wrap(handleWhitelistRename));
+  orca.panels.handle("xhai.whitelist.remove", wrap(handleWhitelistRemove));
   orca.panels.handle("xhai.personalize.save", wrap(handlePersonalizeSave));
   orca.panels.handle("xhai.pairing.issue", wrap(handlePairingIssue));
   orca.panels.handle("xhai.pairing.end", wrap(handlePairingEnd));
+  orca.panels.handle("xhai.diagnostics.run", wrap(handleDiagnosticsRun));
   orca.panels.handle("xhai.bind.start", wrap(async () => ({ ok: true, binding: await startQrBind({ force: false }) })));
   orca.panels.handle("xhai.bind.refresh", wrap(async () => ({ ok: true, binding: await startQrBind({ force: true }) })));
   orca.panels.handle("xhai.bind.status", wrap(async () => ({ ok: true, binding: bindWireState() })));
@@ -2070,6 +2340,14 @@ export default async function activate(orca) {
     writePairingFile(await readPairingState());
   } catch (e) {
     wlog(`写入 pairing.json 失败：${e.message}`);
+  }
+  // 升级后自动检测并同步过期的自动化 prompt（仅当 prompt 中仍有 [qqbot-config] 块时，避免覆盖用户完全自定义的 prompt）
+  if (config.botName && config.automationId) {
+    try {
+      await ensurePromptSynced(config);
+    } catch (e) {
+      wlog(`自动检查 prompt 同步失败：${e.message}`);
+    }
   }
   await stopOrphanBridge(config, secrets);
   if (config.autoStart && isConfigured(config, secrets)) {

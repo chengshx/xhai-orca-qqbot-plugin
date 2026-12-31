@@ -69,6 +69,7 @@ export function sanitizeRuntimeCommands(raw) {
       replies: Array.isArray(item.replies) ? item.replies.map((r) => String(r ?? "")).filter(Boolean) : [],
       description: String(item.description || "").trim(),
       enabled: item.enabled !== false,
+      permission: item.permission === "admin" ? "admin" : "all",
     });
   }
   return out;

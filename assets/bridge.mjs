@@ -1198,14 +1198,19 @@ function expireIdleLocalContext(chatKey, now = Date.now()) {
   log("info", `会话闲置超过 ${timeoutMinutes} 分钟，已清理本地上下文：chat_key=${chatKey}`);
   return true;
 }
-function commandAccessAllowed(userRole, userOpenid = "") {
+function isAdminRole(userRole) {
+  return userRole === "master" || userRole === "owner" || userRole === "admin";
+}
+function commandAccessAllowed(userRole, userOpenid = "", permission = "all") {
   const mode = runtimeCfg.commandAccessMode || "open";
   if (mode === "disabled") return false;
   if (mode === "allowlist") {
     const list = Array.isArray(runtimeCfg.commandOpenids) ? runtimeCfg.commandOpenids : [];
-    return Boolean(userOpenid && list.includes(String(userOpenid)));
+    if (!userOpenid || !list.includes(String(userOpenid))) return false;
+  } else if (mode === "admin") {
+    if (!isAdminRole(userRole)) return false;
   }
-  if (mode === "admin") return userRole === "master" || userRole === "owner" || userRole === "admin";
+  if (permission === "admin" && !isAdminRole(userRole)) return false;
   return true;
 }
 function buildContextText(chatKey, opts = {}) {
@@ -1442,14 +1447,14 @@ async function handleMessage(chatType, d, opts = {}) {
     if (localCmd) {
       const now = Date.now();
       state.seen[msgId] = now;
-      if (!commandAccessAllowed(userRole, userOpenid)) {
+      if (!commandAccessAllowed(userRole, userOpenid, localCmd.command?.permission)) {
         pruneState(now);
         saveState();
         pushDecision({
           ...decisionBase,
           lane: "local",
           outcome: "ignored",
-          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，role=${userRole}）`,
+          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，permission=${localCmd.command?.permission || "all"}，role=${userRole}）`,
         });
         await sendCommandReply(
           chatType,
@@ -2383,9 +2388,11 @@ async function formatTaskProgress(chatKey) {
   }
   return lines.join("\n");
 }
-function formatHelpText() {
+function formatHelpText(userRole = "") {
   const lines = [pickPhrase("help_title")];
-  const commands = getEnabledLocalCommands();
+  const commands = getEnabledLocalCommands().filter(
+    (cmd) => cmd.permission !== "admin" || isAdminRole(userRole),
+  );
   if (!commands.length) {
     lines.push("（现在没有可用的固定指令）");
   } else {
@@ -2396,6 +2403,7 @@ function formatHelpText() {
         .filter(Boolean);
       let label = triggers.join(" / ");
       if (cmd.action === "cancel") label += " [序号]";
+      if (cmd.permission === "admin") label += "（仅管理员）";
       const desc = String(cmd.description || "").trim();
       lines.push(`· ${label}${desc ? `：${desc}` : ""}`);
     }
@@ -2446,7 +2454,7 @@ async function handleLocalCommand(match, info) {
     return;
   }
   if (match.action === "help") {
-    await sendCommandReply(chatType, target, msgId, formatHelpText(), mentionOpts);
+    await sendCommandReply(chatType, target, msgId, formatHelpText(userRole), mentionOpts);
     return;
   }
   if (match.action === "reset") {
@@ -2618,8 +2626,9 @@ async function handleLocalCommand(match, info) {
       log("info", `已取消排队任务：msg_id=${removed.msgId} chat_key=${chatKey}`);
       await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_success"), mentionOpts);
     };
+    const canManageOthers = isAdminRole(userRole);
     const cancelActive = async () => {
-      if (active?.task?.userOpenid !== userOpenid) {
+      if (active?.task?.userOpenid !== userOpenid && !canManageOthers) {
         await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
         return;
       }
@@ -2634,8 +2643,12 @@ async function handleLocalCommand(match, info) {
         }
       }
       if (idx < 0) {
-        if (active?.task?.userOpenid === userOpenid) {
+        if (active && (active.task?.userOpenid === userOpenid || canManageOthers)) {
           await cancelActive();
+          return;
+        }
+        if (canManageOthers && waiting.length) {
+          await cancelQueuedAt(waiting.length - 1);
           return;
         }
         await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_none"), mentionOpts);
@@ -2658,7 +2671,7 @@ async function handleLocalCommand(match, info) {
       await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_out_of_range", { pos }), mentionOpts);
       return;
     }
-    if (waiting[idx].userOpenid !== userOpenid) {
+    if (waiting[idx].userOpenid !== userOpenid && !canManageOthers) {
       await sendCommandReply(chatType, target, msgId, pickPhrase("cancel_not_mine"), mentionOpts);
       return;
     }
@@ -2705,7 +2718,7 @@ async function interruptActiveTask(chatKey) {
   return true;
 }
 
-async function enqueueTask(norm, classification) {
+async function enqueueTask(norm, classification, opts = {}) {
   const now = Date.now();
   const chatKey = norm.chatKey;
   const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
@@ -2778,7 +2791,7 @@ async function enqueueTask(norm, classification) {
     chat_type: norm.chatType,
     target: norm.target,
     chat_key: chatKey,
-    next_seq: 2, // 回执占用 msg_seq=1
+    next_seq: opts.skipAck ? 1 : 2, // 回执占用 msg_seq=1
     wake_reason: norm.wakeReason || "",
     user_openid: norm.userOpenid || "",
     user_name: norm.userName || "",
@@ -2808,15 +2821,20 @@ async function enqueueTask(norm, classification) {
     : ahead > 0
       ? pickPhrase("ack_queued", { ahead, user: norm.userName || "朋友", task: taskSummary })
       : pickPhrase("ack_immediate", { ahead: 0, user: norm.userName || "朋友", task: taskSummary });
-  try {
-    await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, ackText, {
-      mentionOpenid: norm.userOpenid,
-      userName: norm.userName || "",
-    });
+  if (opts.skipAck) {
     task.ackSent = true;
-    log("info", `已发送任务回执：msg_id=${norm.msgId}（前面 ${ahead} 条）`);
-  } catch (e) {
-    log("error", `发送任务回执失败：msg_id=${norm.msgId}：${e.message}`);
+    log("info", `跳过被动回执（面板重试）：msg_id=${norm.msgId}`);
+  } else {
+    try {
+      await sendQQPassive(norm.chatType, norm.target, norm.msgId, 1, ackText, {
+        mentionOpenid: norm.userOpenid,
+        userName: norm.userName || "",
+      });
+      task.ackSent = true;
+      log("info", `已发送任务回执：msg_id=${norm.msgId}（前面 ${ahead} 条）`);
+    } catch (e) {
+      log("error", `发送任务回执失败：msg_id=${norm.msgId}：${e.message}`);
+    }
   }
   saveState();
   await dispatchNext(chatKey);
@@ -3298,14 +3316,14 @@ async function handleGroupFullMessage(d) {
     );
     if (localCmd) {
       state.seen[msgId] = now;
-      if (!commandAccessAllowed(userRole, userOpenid)) {
+      if (!commandAccessAllowed(userRole, userOpenid, localCmd.command?.permission)) {
         pruneState(now);
         saveState();
         pushDecision({
           ...decisionBase,
           lane: "local",
           outcome: "ignored",
-          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，role=${userRole}）`,
+          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，permission=${localCmd.command?.permission || "all"}，role=${userRole}）`,
         });
         await sendCommandReply(
           "group",
@@ -3714,6 +3732,107 @@ async function handleActiveSend(body) {
   if (chatType === "group") state.groupWindows[target] = Date.now();
   saveState();
   return { ok: true, sent: sentIds.length, message_ids: sentIds, files: sentFileNames };
+}
+
+// ---------- 面板任务操作（取消 / 重试 / 清空记录） ----------
+async function cancelTaskFromPanel(body) {
+  const chatKey = String(body?.chat_key || "").trim();
+  const msgId = String(body?.msg_id || "").trim();
+  if (!chatKey || !msgId) throw httpError(400, "缺少 chat_key 或 msg_id");
+  const waiting = Array.isArray(state.queues[chatKey]) ? state.queues[chatKey] : [];
+  const qIdx = waiting.findIndex((t) => t && t.msgId === msgId);
+  if (qIdx >= 0) {
+    const [removed] = waiting.splice(qIdx, 1);
+    if (waiting.length) state.queues[chatKey] = waiting;
+    else delete state.queues[chatKey];
+    removeContextEntry(chatKey, msgId);
+    delete state.pending[msgId];
+    recordRecent(removed, "cancelled");
+    pruneState();
+    saveState();
+    log("info", `面板取消排队任务：msg_id=${msgId} chat_key=${chatKey}`);
+    return { ok: true, scope: "queued", msg_id: msgId };
+  }
+  const active = state.activeTasks[chatKey];
+  if (active && active.task?.msgId === msgId) {
+    let runId = String(active.runId || "");
+    if (!runId && active.callId) {
+      try {
+        const states = await getWebhookCallStates();
+        runId = String(states.get(active.callId)?.runId || "");
+      } catch (e) {
+        log("warn", `面板取消：查询 Orca runId 失败：${e.message}`);
+      }
+    }
+    let orcaCancelled = false;
+    if (runId) {
+      const result = await cancelOrcaRun(runId);
+      orcaCancelled = result.ok;
+      if (!result.ok) log("warn", `面板取消：Orca cancel-run 失败（仍本地取消）：${result.error}`);
+    }
+    state.cancelled[msgId] = Date.now();
+    stopTyping(chatKey);
+    clearTaskPoll(chatKey);
+    delete state.activeTasks[chatKey];
+    removeContextEntry(chatKey, msgId);
+    delete state.pending[msgId];
+    recordRecent(active.task, "cancelled", active.startedAt || 0);
+    pruneState();
+    saveState();
+    log("info", `面板取消进行中任务：msg_id=${msgId} chat_key=${chatKey}${orcaCancelled ? "（已请求 Orca cancel-run）" : ""}`);
+    await dispatchNext(chatKey);
+    return { ok: true, scope: "active", msg_id: msgId, orca_cancelled: orcaCancelled };
+  }
+  throw httpError(404, "未找到该任务（可能已完成或已取消）");
+}
+
+async function retryTaskFromPanel(body) {
+  const chatKey = String(body?.chat_key || "").trim();
+  const msgId = String(body?.msg_id || "").trim();
+  if (!chatKey || !msgId) throw httpError(400, "缺少 chat_key 或 msg_id");
+  const recent = Array.isArray(state.recentTasks) ? state.recentTasks : [];
+  const record = recent.find((r) => r && r.chatKey === chatKey && r.msgId === msgId);
+  if (!record) throw httpError(404, "未找到该历史任务记录");
+  const retryable = new Set(["failed", "timeout", "missed", "refused", "unverifiable", "unavailable", "cancelled"]);
+  if (!retryable.has(String(record.status || ""))) {
+    throw httpError(400, "只有失败、超时或已取消的任务可以从面板重试");
+  }
+  const content = String(record.retryContent || record.content || "").trim();
+  if (!content) throw httpError(400, "该任务内容已丢失，无法重试");
+  const chatType = record.chatType === "c2c" ? "c2c" : "group";
+  if (isMemoryChangeDenied(chatType, record.userRole) && isMemoryRuleRequest(record.rawUserText || content)) {
+    throw httpError(403, "当前权限不允许重试涉及记忆/规则修改的任务");
+  }
+  const target = String(record.target || chatIdFromKey(chatKey));
+  const newMsgId = `panel-retry-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+  const norm = {
+    msgId: newMsgId,
+    chatType,
+    target,
+    chatKey,
+    userOpenid: record.userOpenid || "",
+    groupOpenid: chatType === "group" ? target : "",
+    userName: record.userName || "",
+    userRole: record.userRole || "",
+    memberRole: record.memberRole || "",
+    rawUserText: record.rawUserText || content,
+    wakeReason: "retry",
+    eventType: chatType === "c2c" ? "C2C_MESSAGE_CREATE" : "GROUP_AT_MESSAGE_CREATE",
+    content,
+    timestamp: new Date().toISOString(),
+    dedupKey: "",
+  };
+  record.retried = true;
+  await enqueueTask(norm, { lane: "task", reason: `panel-retry:${record.status}` }, { skipAck: true });
+  log("info", `面板重试任务：原 msg_id=${msgId} -> 新 msg_id=${newMsgId} chat_key=${chatKey}`);
+  return { ok: true, msg_id: newMsgId, original_msg_id: msgId };
+}
+
+function clearRecentTasksFromPanel() {
+  state.recentTasks = [];
+  saveState();
+  log("info", "面板清空最近完成记录");
+  return { ok: true };
 }
 
 // ---------- 内联按钮确认 / 审批提问 ----------
@@ -4142,6 +4261,17 @@ const server = http.createServer(async (req, res) => {
       state.pairingClaims = [];
       if (claims.length) saveState();
       return send(200, { ok: true, claims });
+    }
+    if (
+      req.method === "POST" &&
+      (urlPath === "/tasks/cancel" || urlPath === "/tasks/retry" || urlPath === "/tasks/clear-recent")
+    ) {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      const body = await readJsonBody(req);
+      if (urlPath === "/tasks/cancel") return send(200, await cancelTaskFromPanel(body));
+      if (urlPath === "/tasks/retry") return send(200, await retryTaskFromPanel(body));
+      return send(200, clearRecentTasksFromPanel());
     }
     if (req.method === "POST" && urlPath === "/refresh-config") {
       const auth = req.headers["authorization"] || "";
