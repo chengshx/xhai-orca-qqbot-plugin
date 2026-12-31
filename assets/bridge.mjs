@@ -36,8 +36,14 @@ import {
 import {
   DEFAULT_LOCAL_COMMANDS,
   createInitialRuntimeConfig,
+  mergeBuiltinAliases,
   runtimeCfgFromPrompt,
 } from "./runtime-config.mjs";
+import {
+  extractPairingCode,
+  normalizePairingState,
+  validatePairClaim,
+} from "./pairing.mjs";
 import {
   buildAskKeyboard,
   defaultApprovalOptions,
@@ -158,23 +164,24 @@ function resolveUserRole(chatType, d, userOpenid) {
   const isAdmin = Boolean(userOpenid && admins.includes(String(userOpenid)));
   if (chatType === "c2c") {
     if (isAdmin) return "master";
-    if (!admins.length) return "master";
     // 私聊白名单只有 1 个用户时保留兼容行为：该用户视为主人；
     // 多个私聊用户时仅 adminOpenids 中的 openid 为 master，其余为 member。
+    // 开放模式下不能默认人人都是主人：只有唯一白名单用户或 adminOpenids 才是 master。
     // 无法确定白名单时保守按非主人处理，避免启动竞态绕过。
-    const cfgC2c = String(cfg.allowedC2C || "")
-      .split(/[\s,，;；]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const runtimeC2c = Array.isArray(runtimeCfg.allowedChatKeys)
-      ? runtimeCfg.allowedChatKeys
-          .filter((k) => String(k).startsWith("c2c:"))
-          .map((k) => String(k).slice(4))
-          .filter(Boolean)
-      : [];
-    const allowedC2c = cfgC2c.length ? cfgC2c : runtimeC2c;
-    if (allowedC2c.length === 1 && allowedC2c[0] === String(userOpenid)) return "master";
-    return "member";
+    const cfgC2c = parseIdList(cfg.allowedC2C);
+    const runtimeC2c = Array.isArray(runtimeCfg.allowedC2C)
+      ? runtimeCfg.allowedC2C
+      : Array.isArray(runtimeCfg.allowedChatKeys)
+        ? runtimeCfg.allowedChatKeys
+            .filter((k) => String(k).startsWith("c2c:"))
+            .map((k) => String(k).slice(4))
+            .filter(Boolean)
+        : [];
+    const allowedC2c = runtimeC2c.length ? runtimeC2c : cfgC2c;
+    const soleWhitelisted = allowedC2c.length === 1 && allowedC2c[0] === String(userOpenid);
+    if (runtimeCfg.c2cAccessMode === "open") return soleWhitelisted ? "master" : "member";
+    if (!admins.length) return "master";
+    return soleWhitelisted ? "master" : "member";
   }
   const fromEvent = String(d?.author?.member_role || "").toLowerCase();
   const role = fromEvent === "owner" || fromEvent === "admin" || fromEvent === "member" ? fromEvent : "member";
@@ -256,6 +263,7 @@ const state = {
   blockedChats: {},
   botRefs: {},
   decisions: [],
+  pairingClaims: [],
 };
 function pruneState(now = Date.now()) {
   for (const [id, p] of Object.entries(state.pending)) {
@@ -318,6 +326,8 @@ function pruneState(now = Date.now()) {
   }
   if (!Array.isArray(state.decisions)) state.decisions = [];
   else if (state.decisions.length > DECISION_MAX) state.decisions = state.decisions.slice(0, DECISION_MAX);
+  if (!Array.isArray(state.pairingClaims)) state.pairingClaims = [];
+  else if (state.pairingClaims.length > 100) state.pairingClaims = state.pairingClaims.slice(-100);
   for (const [groupOpenid, entry] of groupRateState) {
     if (!entry || now - entry.windowStart > 120000) groupRateState.delete(groupOpenid);
   }
@@ -342,6 +352,7 @@ function loadState() {
         state.botRefs = saved.botRefs;
       }
       if (Array.isArray(saved.decisions)) state.decisions = saved.decisions.slice(0, DECISION_MAX);
+      if (Array.isArray(saved.pairingClaims)) state.pairingClaims = saved.pairingClaims.slice(-100);
     }
   } catch (e) {
     log("warn", `读取 state.json 失败，忽略：${e.message}`);
@@ -612,6 +623,7 @@ async function resolveGatewayUrl() {
 const PHRASE_DEFAULTS = {
   ack_immediate: ["收到，我这就去处理「{task}」，弄好回复你～"],
   ack_queued: ["收到，「{task}」前面还有 {ahead} 条在处理，轮到我就马上回复你～"],
+  ack_interrupt: ["收到，已打断当前任务，马上处理「{task}」～"],
   ack_duplicate: ["「{task}」已经在排队/处理中啦，不用重复发哦，弄好我马上回复你～"],
   queue_title: ["📋 当前任务队列"],
   queue_empty: ["现在队列是空的，随时可以派活～"],
@@ -634,9 +646,29 @@ const PHRASE_DEFAULTS = {
   task_reply_missing: ["这条我处理完了，但结果没成功发出去，麻烦再发一次，我重新给你回复～"],
   help_title: ["📖 可用固定指令"],
   help_footer: ["私聊直接发送指令；群聊需 @我，或开启全量消息后发送唤醒词 + 指令；仅白名单会话生效。"],
+  pairing_success: ["✅ 配对成功，已把{scene}加入{kind}，稍等几秒即可正常对话～"],
+  pairing_wrong_scene: ["这个配对码不是用于当前会话的，请到对应的私聊/群聊里发送；配对码仍然有效哦～"],
+  pairing_revoked: ["这个身份已被移出名单，旧配对码不能再次加入，请在面板重新生成配对码～"],
+  pairing_expired: ["配对码已过期或已作废，请在面板重新生成～"],
+  pairing_disabled: ["这类 QQ 会话的接入已关闭，无法认领配对码～"],
+  command_denied: ["这个指令仅{owner}/管理员可用哦～"],
 };
-// 启动时 fail closed：未成功读取到卡片配置前不启用硬编码默认唤醒词，续聊窗口也从 0 开始
-let runtimeCfg = createInitialRuntimeConfig();
+function parseIdList(raw) {
+  const values = Array.isArray(raw) ? raw : String(raw ?? "").split(/[\s,，;；]+/);
+  return values.map((s) => String(s ?? "").trim()).filter(Boolean);
+}
+// 启动时 fail closed：未成功读取到卡片配置前不启用硬编码默认唤醒词，续聊窗口从 0 开始；
+// 访问模式默认白名单且名单为空（拒绝所有会话），直到卡片配置/本地配置加载完成。
+let runtimeCfg = {
+  ...createInitialRuntimeConfig(),
+  c2cAccessMode: ["allowlist", "open", "disabled"].includes(String(cfg.c2cAccessMode || "").trim()) ? cfg.c2cAccessMode : "allowlist",
+  groupAccessMode: ["allowlist", "open", "disabled"].includes(String(cfg.groupAccessMode || "").trim()) ? cfg.groupAccessMode : "allowlist",
+  commandAccessMode: ["open", "admin", "disabled"].includes(String(cfg.commandAccessMode || "").trim()) ? cfg.commandAccessMode : "open",
+  messageHandlingMode: ["queue", "interrupt"].includes(String(cfg.messageHandlingMode || "").trim()) ? cfg.messageHandlingMode : "queue",
+  allowedC2C: parseIdList(cfg.allowedC2C),
+  allowedGroups: parseIdList(cfg.allowedGroups),
+  accessFromPrompt: false,
+};
 let runtimeCfgSignature = "";
 let runtimeCfgLoading = false;
 let runtimeCfgWarnedAt = 0;
@@ -655,10 +687,37 @@ function parseAllowedChatKeys(automation) {
   }
   return keys.size ? [...keys] : null;
 }
+function getAccessPolicy(chatKey) {
+  const isC2C = String(chatKey || "").startsWith("c2c:");
+  const id = isC2C ? String(chatKey).slice(4) : String(chatKey).slice(6);
+  const mode = isC2C ? runtimeCfg.c2cAccessMode : runtimeCfg.groupAccessMode;
+  if (mode === "disabled") return { mode: "disabled", allowed: false };
+  if (mode === "open") return { mode: "open", allowed: true };
+  const list = isC2C ? runtimeCfg.allowedC2C : runtimeCfg.allowedGroups;
+  let allowed = false;
+  if (Array.isArray(list)) {
+    allowed = list.includes(id);
+  } else if (Array.isArray(runtimeCfg.allowedChatKeys)) {
+    allowed = runtimeCfg.allowedChatKeys.includes(chatKey);
+  } else if (mode !== "allowlist") {
+    // 兼容旧调用：访问模式字段缺失且无自动化过滤时按开放处理
+    allowed = true;
+  }
+  return { mode: "allowlist", allowed };
+}
 function isChatAllowed(chatKey) {
-  const list = runtimeCfg.allowedChatKeys;
-  if (!list) return true;
-  return list.includes(chatKey);
+  return getAccessPolicy(chatKey).allowed;
+}
+function pruneAllowedBlockedChats() {
+  if (!state.blockedChats || typeof state.blockedChats !== "object") return;
+  let changed = false;
+  for (const key of Object.keys(state.blockedChats)) {
+    if (isChatAllowed(key)) {
+      delete state.blockedChats[key];
+      changed = true;
+    }
+  }
+  if (changed) saveState();
 }
 const REQUIRED_BUILTIN_ACTIONS = ["queue", "progress", "cancel", "retry", "reset", "ping", "version", "status", "me", "help"];
 function ensureBuiltinCommands(commands) {
@@ -679,7 +738,7 @@ function ensureBuiltinCommands(commands) {
     );
     if (!exists) list.push({ ...def, replies: [...(def.replies || [])] });
   }
-  return list;
+  return mergeBuiltinAliases(list);
 }
 function applyRuntimeCfg(next) {
   const normalized = { ...next, commands: ensureBuiltinCommands(next.commands) };
@@ -687,10 +746,11 @@ function applyRuntimeCfg(next) {
   if (sig === runtimeCfgSignature) return;
   runtimeCfg = normalized;
   runtimeCfgSignature = sig;
-  pruneBlockedAllowedChats(next.allowedChatKeys);
+  pruneAllowedBlockedChats();
+  const accessSummary = `私聊=${normalized.c2cAccessMode}/${normalized.allowedC2C?.length || 0} 群=${normalized.groupAccessMode}/${normalized.allowedGroups?.length || 0} 指令=${normalized.commandAccessMode} 消息=${normalized.messageHandlingMode}`;
   log(
     "info",
-    `已加载「QQ 消息」卡片配置：唤醒词=${normalized.wakeKeywords.length ? normalized.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${normalized.wakeWindowMinutes} 分钟；白名单会话=${normalized.allowedChatKeys ? `${normalized.allowedChatKeys.length} 个` : "未限制（由卡片过滤）"}；固定指令=${Array.isArray(normalized.commands) ? normalized.commands.length : 0} 条`,
+    `已加载「QQ 消息」卡片配置：唤醒词=${normalized.wakeKeywords.length ? normalized.wakeKeywords.join("、") : "（无，仅 @ 与续聊）"}；续聊窗口=${normalized.wakeWindowMinutes} 分钟；${accessSummary}；固定指令=${Array.isArray(normalized.commands) ? normalized.commands.length : 0} 条`,
   );
 }
 function refreshRuntimeConfig() {
@@ -718,18 +778,47 @@ function refreshRuntimeConfig() {
           const promptCfg = runtimeCfgFromPrompt(prompt, {
             wakeKeywords: runtimeCfg.wakeKeywords,
             wakeWindowMinutes: runtimeCfg.wakeWindowMinutes,
+            c2cAccessMode: runtimeCfg.c2cAccessMode,
+            groupAccessMode: runtimeCfg.groupAccessMode,
+            commandAccessMode: runtimeCfg.commandAccessMode,
+            messageHandlingMode: runtimeCfg.messageHandlingMode,
+            allowedC2C: runtimeCfg.allowedC2C,
+            allowedGroups: runtimeCfg.allowedGroups,
           });
           const allowedChatKeys = parseAllowedChatKeys(automation);
+          const nextCfg = promptCfg
+            ? { ...promptCfg, allowedChatKeys }
+            : { ...runtimeCfg, allowedChatKeys };
+          // 旧版 prompt 没有访问模式字段：按自动化里旧的 chat_key in 过滤条件推导，
+          // 保持升级后的行为与旧版一致（有过滤=白名单，无过滤=开放）。
+          if (!nextCfg.accessFromPrompt) {
+            if (Array.isArray(allowedChatKeys)) {
+              nextCfg.c2cAccessMode = "allowlist";
+              nextCfg.groupAccessMode = "allowlist";
+              nextCfg.allowedC2C = allowedChatKeys
+                .filter((k) => String(k).startsWith("c2c:"))
+                .map((k) => String(k).slice(4))
+                .filter(Boolean);
+              nextCfg.allowedGroups = allowedChatKeys
+                .filter((k) => String(k).startsWith("group:"))
+                .map((k) => String(k).slice(6))
+                .filter(Boolean);
+            } else if (allowedChatKeys === null) {
+              nextCfg.c2cAccessMode = "open";
+              nextCfg.groupAccessMode = "open";
+              nextCfg.allowedC2C = [];
+              nextCfg.allowedGroups = [];
+            }
+          }
           if (!promptCfg) {
             if (Date.now() - runtimeCfgWarnedAt > 5 * 60 * 1000) {
               runtimeCfgWarnedAt = Date.now();
               log("warn", "「QQ 消息」自动化 prompt 中没有 [qqbot-config] 块，沿用当前唤醒配置");
             }
-            applyRuntimeCfg({ ...runtimeCfg, allowedChatKeys });
           } else {
             runtimeCfgWarnedAt = 0;
-            applyRuntimeCfg({ ...promptCfg, allowedChatKeys });
           }
+          applyRuntimeCfg(nextCfg);
         } catch (e) {
           if (Date.now() - runtimeCfgWarnedAt > 5 * 60 * 1000) {
             runtimeCfgWarnedAt = Date.now();
@@ -926,7 +1015,117 @@ async function buildInboundAttachmentNotes(attachments, { msgId, label = "" }) {
   return notes;
 }
 
+// ---------- 配对码白名单认领 ----------
+let pairingFileCache = { path: "", mtimeMs: -1, size: -1, challenges: [] };
+function loadPairingChallenges() {
+  const filePath = path.resolve(configDir, cfg.pairingFile || "pairing.json");
+  try {
+    const stat = fs.statSync(filePath);
+    if (
+      pairingFileCache.path === filePath &&
+      pairingFileCache.mtimeMs === stat.mtimeMs &&
+      pairingFileCache.size === stat.size
+    ) {
+      return pairingFileCache.challenges;
+    }
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const normalized = normalizePairingState(data);
+    pairingFileCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, challenges: normalized.challenges };
+    return normalized.challenges;
+  } catch {
+    pairingFileCache = { path: filePath, mtimeMs: -1, size: -1, challenges: [] };
+    return [];
+  }
+}
+function maskPairCode(code) {
+  const s = String(code || "");
+  return s.length <= 2 ? "**" : `${s.slice(0, 2)}…${s.slice(-1)}`;
+}
+async function tryHandlePairingCode(info) {
+  const code = extractPairingCode(info.rawText);
+  if (!code) return false;
+  const challenges = loadPairingChallenges();
+  if (!challenges.some((c) => c.code === code)) return false;
+  if (state.seen[info.msgId]) return true;
+  const policy = getAccessPolicy(info.chatKey);
+  const purpose = info.chatType === "c2c" ? "allow-c2c" : "allow-group";
+  const claimOpenid = info.chatType === "group" ? info.target : info.userOpenid;
+  const now = Date.now();
+  let reply = "";
+  let outcome = "pairing_claim";
+  if (policy.mode === "disabled") {
+    reply = pickPhrase("pairing_disabled");
+    outcome = "pairing_disabled";
+  } else {
+    const validation = validatePairClaim({ challenges }, { code, purpose, openid: claimOpenid, now });
+    if (!validation.ok) {
+      if (validation.reason === "wrong-scene") {
+        reply = pickPhrase("pairing_wrong_scene");
+        outcome = "pairing_wrong_scene";
+      } else if (validation.reason === "revoked") {
+        reply = pickPhrase("pairing_revoked");
+        outcome = "pairing_revoked";
+      } else if (validation.reason === "expired") {
+        reply = pickPhrase("pairing_expired");
+        outcome = "pairing_expired";
+      } else {
+        return false;
+      }
+    } else {
+      const kind = purpose === "allow-group" ? "群白名单" : "私聊白名单";
+      const scene = purpose === "allow-group" ? "本群" : info.userName || "你";
+      const claim = {
+        code,
+        purpose,
+        openid: claimOpenid,
+        nickname:
+          purpose === "allow-group" ? (info.userName ? `${info.userName} 所在的群` : "群聊") : info.userName || "",
+        scene: info.chatType,
+        sceneName: info.chatType === "group" ? "群聊" : "私聊",
+        userName: info.userName || "",
+        claimedAt: now,
+      };
+      const existing = Array.isArray(state.pairingClaims) ? state.pairingClaims : [];
+      if (!existing.some((c) => c.code === code && c.openid === claimOpenid)) {
+        existing.push(claim);
+        state.pairingClaims = existing.slice(-100);
+      }
+      reply = pickPhrase("pairing_success", { kind, scene });
+      outcome = "pairing_claim";
+    }
+  }
+  if (!reply) return false;
+  const seenAt = Date.now();
+  state.seen[info.msgId] = seenAt;
+  pruneState(seenAt);
+  saveState();
+  pushDecision({
+    ...(info.decisionBase || {}),
+    msgId: info.msgId,
+    chatType: info.chatType,
+    chatKey: info.chatKey,
+    userName: info.userName,
+    userOpenid: info.userOpenid,
+    content: `[配对码 ${maskPairCode(code)}]`,
+    eventType: info.eventType || "PAIRING",
+    outcome,
+    reason: `配对码 ${maskPairCode(code)}：${outcome}`,
+  });
+  log("info", `配对码处理：msg_id=${info.msgId} chat_key=${info.chatKey} outcome=${outcome} code=${maskPairCode(code)}`);
+  await sendCommandReply(info.chatType, info.target, info.msgId, reply, {
+    mentionOpenid: info.userOpenid,
+    userName: info.userName || "",
+  });
+  return true;
+}
+
 // ---------- 入站：QQ 事件 -> Orca webhook ----------
+function commandAccessAllowed(userRole) {
+  const mode = runtimeCfg.commandAccessMode || "open";
+  if (mode === "disabled") return false;
+  if (mode === "admin") return userRole === "master" || userRole === "owner" || userRole === "admin";
+  return true;
+}
 function buildContextText(chatKey, opts = {}) {
   const { maxUserTs = Infinity, excludeMsgId = "", speaker = "" } = opts;
   const list = selectRelevantContext(state.contexts[chatKey] || [], {
@@ -1081,7 +1280,28 @@ async function handleMessage(chatType, d, opts = {}) {
     quoted: quoteLog.quotedBot ? "bot" : quoteLog.quotedOther ? "other" : "",
   };
 
+  if (
+    await tryHandlePairingCode({
+      chatType,
+      target,
+      chatKey,
+      userOpenid,
+      userName,
+      msgId,
+      rawText: rawUserText || analysis.matchText,
+      eventType,
+      decisionBase,
+    })
+  ) {
+    return;
+  }
   if (!isChatAllowed(chatKey)) {
+    const accessMode = getAccessPolicy(chatKey).mode;
+    if (accessMode === "disabled") {
+      pushDecision({ ...decisionBase, outcome: "ignored", reason: "当前会话类型接入已关闭" });
+      log("debug", `会话类型接入已关闭，忽略消息：chat_key=${chatKey}`);
+      return;
+    }
     recordBlockedChat(chatKey, { target, userOpenid, userName, content, eventType, wakeReason });
     pushDecision({ ...decisionBase, outcome: "ignored", reason: "白名单拦截" });
     log("info", `消息被白名单拦截：chat_key=${chatKey}（如要允许，请在 Xhai QQBot 面板把它加入白名单）`);
@@ -1115,7 +1335,7 @@ async function handleMessage(chatType, d, opts = {}) {
     return;
   }
 
-  if (!opts.localCommandChecked) {
+  if (!opts.localCommandChecked && runtimeCfg.commandAccessMode !== "disabled") {
     const localCmd = detectLocalCommand(analysis, {
       commands: runtimeCfg.commands,
       wakeKeywords,
@@ -1124,6 +1344,24 @@ async function handleMessage(chatType, d, opts = {}) {
     if (localCmd) {
       const now = Date.now();
       state.seen[msgId] = now;
+      if (!commandAccessAllowed(userRole)) {
+        pruneState(now);
+        saveState();
+        pushDecision({
+          ...decisionBase,
+          lane: "local",
+          outcome: "ignored",
+          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，role=${userRole}）`,
+        });
+        await sendCommandReply(
+          chatType,
+          target,
+          msgId,
+          pickPhrase("command_denied", { owner: cfg.ownerTitle || "主人", user: userName || "朋友" }),
+          { mentionOpenid: userOpenid, userName: userName || "" },
+        );
+        return;
+      }
       if (
         chatType === "group" &&
         (wakeReason === "mention" ||
@@ -2099,6 +2337,8 @@ async function handleLocalCommand(match, info) {
         `上下文消息：${contextCount} 条`,
         `唤醒词：${keywords.length ? keywords.join("、") : "无"}`,
         `续聊窗口：${winMinutes} 分钟`,
+        `访问模式：私聊 ${runtimeCfg.c2cAccessMode} / 群 ${runtimeCfg.groupAccessMode}`,
+        `消息处理：${runtimeCfg.messageHandlingMode === "interrupt" ? "插话（打断当前任务）" : "排队"}`,
         `QQ 网关：${wsConnected ? "已连接" : "未连接"}`,
       ].join("\n"),
       mentionOpts,
@@ -2256,6 +2496,44 @@ async function handleLocalCommand(match, info) {
   }
 }
 
+async function interruptActiveTask(chatKey) {
+  const active = state.activeTasks[chatKey];
+  if (!active) return true;
+  const task = active?.task || {};
+  let runId = String(active.runId || "");
+  if (!runId && active.callId) {
+    try {
+      const states = await getWebhookCallStates();
+      runId = String(states.get(active.callId)?.runId || "");
+    } catch (e) {
+      log("warn", `插话模式：查询 Orca runId 失败：${e.message}`);
+    }
+  }
+  if (runId) {
+    const result = await cancelOrcaRun(runId);
+    if (!result.ok) {
+      // 取消失败时保持当前任务继续运行，新消息退回排队，避免两个任务并发执行
+      log("warn", `插话模式：取消当前 Orca 任务失败（${result.error}），新消息改为排队`);
+      return false;
+    }
+  } else if (active.callId) {
+    log("warn", `插话模式：未找到当前任务 runId（callId=${active.callId}），新消息改为排队`);
+    return false;
+  }
+  if (task.msgId) state.cancelled[task.msgId] = Date.now();
+  clearTaskPoll(chatKey);
+  delete state.activeTasks[chatKey];
+  if (task.msgId) {
+    removeContextEntry(chatKey, task.msgId);
+    delete state.pending[task.msgId];
+    recordRecent(task, "cancelled", active.startedAt || 0);
+  }
+  pruneState();
+  saveState();
+  log("info", `插话模式：已中断当前任务：msg_id=${task.msgId || "?"} chat_key=${chatKey}`);
+  return true;
+}
+
 async function enqueueTask(norm, classification) {
   const now = Date.now();
   const chatKey = norm.chatKey;
@@ -2301,7 +2579,11 @@ async function enqueueTask(norm, classification) {
     );
     return;
   }
-  const ahead = (active ? 1 : 0) + waiting.length;
+  let interrupted = false;
+  if (runtimeCfg.messageHandlingMode === "interrupt" && active) {
+    interrupted = await interruptActiveTask(chatKey);
+  }
+  const ahead = interrupted ? 0 : (active && !interrupted ? 1 : 0) + waiting.length;
   const task = {
     msgId: norm.msgId,
     chatType: norm.chatType,
@@ -2341,16 +2623,18 @@ async function enqueueTask(norm, classification) {
     ts: now,
   });
   state.contexts[chatKey] = ctxList.slice(-40);
-  state.queues[chatKey] = [...waiting, task];
+  if (interrupted) state.queues[chatKey] = [task, ...waiting];
+  else state.queues[chatKey] = [...waiting, task];
   state.seen[norm.msgId] = now;
   pruneState(now);
   saveState();
   log(
     "info",
-    `收到 QQ ${norm.chatType} 消息（唤醒=${norm.wakeReason}，通道=task，${classification.reason}）：msg_id=${norm.msgId} ${norm.chatType === "c2c" ? `user_openid=${norm.userOpenid}` : `group_openid=${norm.groupOpenid} member_openid=${norm.userOpenid}`}`,
+    `收到 QQ ${norm.chatType} 消息（唤醒=${norm.wakeReason}，通道=task，${classification.reason}${interrupted ? "，插话打断" : ""}）：msg_id=${norm.msgId} ${norm.chatType === "c2c" ? `user_openid=${norm.userOpenid}` : `group_openid=${norm.groupOpenid} member_openid=${norm.userOpenid}`}`,
   );
-  const ackText =
-    ahead > 0
+  const ackText = interrupted
+    ? pickPhrase("ack_interrupt", { user: norm.userName || "朋友", task: taskSummary })
+    : ahead > 0
       ? pickPhrase("ack_queued", { ahead, user: norm.userName || "朋友", task: taskSummary })
       : pickPhrase("ack_immediate", { ahead: 0, user: norm.userName || "朋友", task: taskSummary });
   try {
@@ -2662,7 +2946,46 @@ async function handleGroupFullMessage(d) {
   const userName = String(author.member_nickname || author.username || "");
   const preAnalysis = analyzeMessage(d);
   const content = preAnalysis.displayContent;
+  if (
+    await tryHandlePairingCode({
+      chatType: "group",
+      target: groupOpenid,
+      chatKey,
+      userOpenid,
+      userName,
+      msgId,
+      rawText: preAnalysis.matchText || content,
+      eventType: "GROUP_MESSAGE_CREATE",
+      decisionBase: {
+        msgId,
+        chatType: "group",
+        chatKey,
+        userName,
+        userOpenid,
+        content: content || "(空消息)",
+        eventType: "GROUP_MESSAGE_CREATE",
+      },
+    })
+  ) {
+    return;
+  }
   if (!isChatAllowed(chatKey)) {
+    const accessMode = getAccessPolicy(chatKey).mode;
+    if (accessMode === "disabled") {
+      pushDecision({
+        msgId,
+        chatType: "group",
+        chatKey,
+        userName,
+        userOpenid,
+        content: content || "(空消息)",
+        eventType: "GROUP_MESSAGE_CREATE",
+        outcome: "ignored",
+        reason: "当前会话类型接入已关闭",
+      });
+      log("debug", `群聊接入已关闭，忽略消息：chat_key=${chatKey}`);
+      return;
+    }
     recordBlockedChat(chatKey, {
       target: groupOpenid,
       userOpenid,
@@ -2767,7 +3090,7 @@ async function handleGroupFullMessage(d) {
 
   // 群全量消息中的本地固定指令：仅 @机器人/引用机器人 或命中唤醒词时触发，
   // 且只使用剔除 mention 占位后的用户自写正文（@张三 不会触发「帮助」「查看队列」等）。
-  if (selfMentioned || keyword) {
+  if ((selfMentioned || keyword) && runtimeCfg.commandAccessMode !== "disabled") {
     const localCmd = detectLocalCommand(
       selfMentioned === analysis.selfMentioned ? analysis : { ...analysis, selfMentioned },
       {
@@ -2778,6 +3101,24 @@ async function handleGroupFullMessage(d) {
     );
     if (localCmd) {
       state.seen[msgId] = now;
+      if (!commandAccessAllowed(userRole)) {
+        pruneState(now);
+        saveState();
+        pushDecision({
+          ...decisionBase,
+          lane: "local",
+          outcome: "ignored",
+          reason: `固定指令无权限（commandAccessMode=${runtimeCfg.commandAccessMode}，role=${userRole}）`,
+        });
+        await sendCommandReply(
+          "group",
+          groupOpenid,
+          msgId,
+          pickPhrase("command_denied", { owner: cfg.ownerTitle || "主人", user: userName || "朋友" }),
+          { mentionOpenid: userOpenid, userName: userName || "" },
+        );
+        return;
+      }
       if (isRealGroupWakeReason(wakeReason)) state.groupWindows[groupOpenid] = now;
       pruneState(now);
       saveState();
@@ -3528,6 +3869,14 @@ const server = http.createServer(async (req, res) => {
       if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
       return send(200, { ok: true, ...buildDecisionsSnapshot() });
     }
+    if (req.method === "POST" && urlPath === "/pairing/claims/consume") {
+      const auth = req.headers["authorization"] || "";
+      if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
+      const claims = Array.isArray(state.pairingClaims) ? state.pairingClaims : [];
+      state.pairingClaims = [];
+      if (claims.length) saveState();
+      return send(200, { ok: true, claims });
+    }
     if (req.method === "POST" && urlPath === "/refresh-config") {
       const auth = req.headers["authorization"] || "";
       if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
@@ -3535,6 +3884,12 @@ const server = http.createServer(async (req, res) => {
       return send(200, {
         ok: true,
         allowed_chats: Array.isArray(runtimeCfg.allowedChatKeys) ? runtimeCfg.allowedChatKeys.length : null,
+        access: {
+          c2c: runtimeCfg.c2cAccessMode,
+          group: runtimeCfg.groupAccessMode,
+          command: runtimeCfg.commandAccessMode,
+          messageHandling: runtimeCfg.messageHandlingMode,
+        },
       });
     }
     const isAskRoute = urlPath === "/approval" || urlPath === "/ask";

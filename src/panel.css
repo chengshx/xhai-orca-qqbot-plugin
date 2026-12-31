@@ -2134,3 +2134,51 @@ label.check input[type="checkbox"]:focus-visible {
     flex-direction: column;
   }
 }
+
+/* 配对码白名单认领 */
+.pairing-actions {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+.pairing-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.pairing-item {
+  background: var(--orca-muted);
+  border: 1px solid var(--orca-border);
+  border-radius: 12px;
+  padding: 12px;
+}
+.pairing-head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pairing-head .row {
+  margin-left: auto;
+}
+.pairing-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 20px;
+  letter-spacing: 0.18em;
+}
+.pairing-claims {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+.pairing-claim {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.pairing-claim.revoked {
+  color: var(--orca-muted-foreground);
+  text-decoration: line-through;
+}

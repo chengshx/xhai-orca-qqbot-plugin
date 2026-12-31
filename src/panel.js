@@ -6,6 +6,8 @@ const CONFIG_INPUT_IDS = [
   "appId",
   "allowedC2C",
   "allowedGroups",
+  "c2cAccessMode",
+  "groupAccessMode",
   "wakeKeywords",
   "wakeWindowMinutes",
   "replyPort",
@@ -44,6 +46,8 @@ const ADVANCED_DEFAULTS = {
   ownerTitle: "主人",
   groupOverrides: "",
   groupMemoryPolicy: "admin",
+  commandAccessMode: "open",
+  messageHandlingMode: "queue",
   groupRateLimitPerMinute: 10,
   groupQuietHours: "",
   groupPrompt: "",
@@ -218,6 +222,47 @@ function bindIsActive(phase) {
   return phase === "starting" || phase === "waiting" || phase === "saving";
 }
 
+function renderPairing(pairing) {
+  const list = $("pairingList");
+  if (!list) return;
+  const challenges = Array.isArray(pairing?.challenges) ? pairing.challenges : [];
+  list.replaceChildren();
+  if (!challenges.length) {
+    list.appendChild(el("div", "muted small", "暂无进行中的配对码"));
+    return;
+  }
+  for (const ch of challenges) {
+    const card = el("div", "pairing-item");
+    const head = el("div", "pairing-head");
+    const code = el("strong", "pairing-code", ch.code || "");
+    const meta = el("span", "muted small", `${ch.purposeLabel || ch.purpose || ""} · 有效至 ${fmtClock(ch.expiresAt)}`);
+    const copyBtn = el("button", "btn ghost sm", "复制");
+    copyBtn.type = "button";
+    copyBtn.dataset.copyPair = ch.code || "";
+    const endBtn = el("button", "btn ghost sm", "作废");
+    endBtn.type = "button";
+    endBtn.dataset.endPair = ch.code || "";
+    const actions = el("div", "row");
+    actions.append(copyBtn, endBtn);
+    head.append(code, meta, actions);
+    card.appendChild(head);
+    const claimList = el("div", "pairing-claims");
+    const claims = Array.isArray(ch.claims) ? ch.claims : [];
+    if (!claims.length) {
+      claimList.appendChild(el("div", "muted small", "等待用户在 QQ 中发送配对码…"));
+    } else {
+      for (const c of claims) {
+        const stateLabel = c.state === "added" ? "已加入" : c.state === "existing" ? "已在名单" : "已撤销";
+        const who = c.nickname ? `${c.nickname}（${shortText(c.openid, 4, 4)}）` : shortText(c.openid, 4, 4);
+        const cls = c.state === "revoked" ? "pairing-claim revoked" : "pairing-claim";
+        claimList.appendChild(el("div", cls, `${stateLabel} · ${who}`));
+      }
+    }
+    card.appendChild(claimList);
+    list.appendChild(card);
+  }
+}
+
 function renderBindState(binding) {
   const box = $("qrBindBox");
   const img = $("qrBindImg");
@@ -343,11 +388,33 @@ async function runBindAction(name, toastText = "") {
   return res;
 }
 
+const syncedWhitelistFields = {};
+const WHITELIST_SYNC_IDS = ["allowedC2C", "allowedGroups", "c2cAccessMode", "groupAccessMode"];
+
+function syncWhitelistFromStatus(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  for (const id of WHITELIST_SYNC_IDS) {
+    const node = $(id);
+    if (!node || !Object.prototype.hasOwnProperty.call(cfg, id)) continue;
+    const incoming = String(cfg[id] ?? "");
+    const prev = Object.prototype.hasOwnProperty.call(syncedWhitelistFields, id)
+      ? syncedWhitelistFields[id]
+      : String(node.value);
+    // 只有用户没有未保存改动（当前值仍等于上次同步值）时才跟随后台变化（如配对码认领）
+    if (node.value === prev && incoming !== prev) node.value = incoming;
+    syncedWhitelistFields[id] = incoming;
+  }
+}
+
 function fillForm(cfg) {
   if (!cfg) return;
   for (const id of CONFIG_INPUT_IDS) {
     if (id === "botName") continue;
     if (Object.prototype.hasOwnProperty.call(cfg, id)) setVal(id, cfg[id]);
+  }
+  for (const id of WHITELIST_SYNC_IDS) {
+    const node = $(id);
+    if (node) syncedWhitelistFields[id] = String(node.value);
   }
   $("autoStart").checked = cfg.autoStart !== false;
   syncBotOptions(cfg.botName ?? "");
@@ -532,6 +599,8 @@ function applyStatus(res, { quiet = false } = {}) {
   }
 
   if (res.personalize && !personalizeReady) renderPersonalizeEditor(res.personalize);
+  renderPairing(res.pairing);
+  syncWhitelistFromStatus(res.config);
 }
 
 async function refreshStatus({ quiet = false } = {}) {
@@ -1331,6 +1400,47 @@ async function init() {
   wire("cancelQrBtn", async () => {
     await runBindAction("xhai.bind.cancel", "已取消扫码绑定");
   });
+  wire("issuePairBtn", async () => {
+    const purpose = val("pairingPurpose");
+    const res = await req("xhai.pairing.issue", { purpose });
+    if (res.ok) {
+      applyStatus(res, { quiet: true });
+      showToast(res.message || "已生成配对码", "ok");
+    } else {
+      showToast(res.error || "生成配对码失败", "error");
+    }
+  });
+  const pairingList = $("pairingList");
+  if (pairingList) {
+    pairingList.addEventListener("click", async (ev) => {
+      const target = ev.target instanceof HTMLElement ? ev.target.closest("button") : null;
+      if (!target) return;
+      if (target.dataset.copyPair) {
+        const code = target.dataset.copyPair;
+        let copied = false;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(code);
+            copied = true;
+          }
+        } catch {
+          copied = false;
+        }
+        if (!copied) copied = copyTextFallback(code);
+        showToast(copied ? `配对码已复制：${code}` : `配对码：${code}`, copied ? "ok" : "info");
+        return;
+      }
+      if (target.dataset.endPair) {
+        const res = await req("xhai.pairing.end", { code: target.dataset.endPair });
+        if (res.ok) {
+          applyStatus(res, { quiet: true });
+          showToast(res.message || "已作废配对码", "info");
+        } else {
+          showToast(res.error || "作废配对码失败", "error");
+        }
+      }
+    });
+  }
   wire("resetAdvancedBtn", async () => {
     resetAdvancedForm();
     const res = await saveConfig({ silent: true });

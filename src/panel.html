@@ -171,13 +171,31 @@
 
         <section class="card" id="whitelistCard">
           <h2>白名单与唤醒</h2>
-          <div class="muted small">不知道对方的 openid？到「日志」页的「最近拦截的会话」里查看并一键加入。</div>
+          <div class="muted small">不知道对方的 openid？到「日志」页的「最近拦截的会话」里查看并一键加入，或在下方用配对码让对方发送加入。访问模式为「开放」时不需要填写白名单。</div>
+          <div class="grid2">
+            <label>
+              私聊访问模式
+              <select id="c2cAccessMode">
+                <option value="allowlist">白名单（默认）</option>
+                <option value="open">开放（所有私聊）</option>
+                <option value="disabled">关闭（忽略所有私聊）</option>
+              </select>
+            </label>
+            <label>
+              群聊访问模式
+              <select id="groupAccessMode">
+                <option value="allowlist">白名单（默认）</option>
+                <option value="open">开放（所有群）</option>
+                <option value="disabled">关闭（忽略所有群）</option>
+              </select>
+            </label>
+          </div>
           <label>
-            允许的私聊 user_openid（每行或逗号一个；留空则私聊消息全部拦截）
+            允许的私聊 user_openid（白名单模式生效；每行或逗号一个）
             <textarea id="allowedC2C" rows="2" placeholder="例如：2574F32A70606E1560F5C0F30C167B63"></textarea>
           </label>
           <label>
-            允许的群 group_openid（每行或逗号一个）
+            允许的群 group_openid（白名单模式生效；每行或逗号一个）
             <textarea id="allowedGroups" rows="2" placeholder="例如：3A86484326BD45E5575A7BE915029185"></textarea>
           </label>
           <label>
@@ -190,6 +208,23 @@
           </label>
           <div class="btn-row">
             <button class="btn primary sm" id="saveWhitelistBtn">保存配置</button>
+          </div>
+        </section>
+
+        <section class="card" id="pairingCard">
+          <h2>配对码添加白名单</h2>
+          <div class="muted small">
+            不知道对方/群的 openid？生成 6 位配对码，让对方在目标私聊或群聊里直接发送（群聊可直接发送或 @机器人）。配对码 10 分钟内有效，同一码可连续添加多人；把成员移出白名单后，旧配对码不能再次把该身份加回。
+          </div>
+          <div class="row pairing-actions">
+            <select id="pairingPurpose" aria-label="配对码用途">
+              <option value="allow-c2c">私聊白名单</option>
+              <option value="allow-group">群白名单</option>
+            </select>
+            <button class="btn primary sm" id="issuePairBtn">生成配对码</button>
+          </div>
+          <div id="pairingList" class="pairing-list">
+            <div class="muted small">暂无进行中的配对码</div>
           </div>
         </section>
 
@@ -247,6 +282,21 @@
                   <option value="master">仅主人私聊</option>
                   <option value="admin">群主/管理员 + 主人（默认）</option>
                   <option value="all">不限制（不推荐）</option>
+                </select>
+              </label>
+              <label>
+                固定指令权限
+                <select id="commandAccessMode">
+                  <option value="open">所有白名单用户（默认）</option>
+                  <option value="admin">仅主人/群主/管理员</option>
+                  <option value="disabled">关闭固定指令</option>
+                </select>
+              </label>
+              <label>
+                消息处理方式
+                <select id="messageHandlingMode">
+                  <option value="queue">排队（默认，按顺序处理）</option>
+                  <option value="interrupt">插话（打断当前任务并优先处理新消息）</option>
                 </select>
               </label>
               <label>
