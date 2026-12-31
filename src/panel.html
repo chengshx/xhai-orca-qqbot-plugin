@@ -82,11 +82,11 @@
           <summary>快速开始（4 步）</summary>
           <ol class="steps">
             <li>
-              在 <button class="linklike" id="openQqBtn">QQ 开放平台</button> 创建机器人，拿到 AppID / AppSecret；事件接收方式选
-              <b>WebSocket</b>。需要群关键词唤醒时，在测试群把「机器人可获取的群聊消息范围」设为「获取群内全部消息」。文档见
+              在 <button class="linklike" id="openQqBtn">QQ 开放平台</button> 创建机器人，拿到 AppID / AppSecret（也可以在「配置」页点
+              <b>获取绑定二维码</b>，用手机 QQ 扫码自动获取）；事件接收方式选 <b>WebSocket</b>。需要群关键词唤醒时，在测试群把「机器人可获取的群聊消息范围」设为「获取群内全部消息」。文档见
               <button class="linklike" id="openDocsBtn">QQ 机器人文档</button>。
             </li>
-            <li>到「配置」页填好「机器人信息」并点 <b>保存配置</b>。</li>
+            <li>到「配置」页填好「机器人信息」（或扫码绑定）并点 <b>保存配置</b>。</li>
             <li>
               点 <b>创建 / 更新 QQ 消息自动化</b>，然后在 Orca 里打开「QQ 消息」自动化卡片，点 <b>Copy URL</b>，粘贴到
               「Webhook URL」，再点保存配置。
@@ -102,6 +102,28 @@
 
       <!-- 配置 -->
       <section class="tab-panel hidden" id="panelConfig" role="tabpanel" aria-labelledby="tabConfig" data-panel="config">
+        <section class="card" id="qrBindCard">
+          <h2>扫码绑定机器人（推荐）</h2>
+          <div class="muted small">
+            用手机 QQ 扫描二维码并按提示完成绑定，会自动填写 AppID 并保存 AppSecret（凭据只保存在本机 Orca secrets，不会显示在面板里）。也可以继续在下方手动填写。
+          </div>
+          <div id="qrBindBox" class="qr-bind hidden">
+            <img id="qrBindImg" class="qr-img hidden" alt="QQ 机器人绑定二维码" />
+            <div class="qr-bind-info">
+              <div id="qrBindStatus" class="qr-status">正在获取二维码…</div>
+              <div id="qrBindHint" class="muted small"></div>
+              <div class="muted small">二维码过期后会自动刷新；请在手机 QQ 中确认绑定。</div>
+              <div class="btn-row">
+                <button class="btn sm" id="refreshQrBtn">刷新二维码</button>
+                <button class="btn sm" id="cancelQrBtn">取消</button>
+              </div>
+            </div>
+          </div>
+          <div class="btn-row actions">
+            <button class="btn primary sm" id="startQrBindBtn">获取绑定二维码</button>
+          </div>
+        </section>
+
         <section class="card">
           <h2>机器人信息</h2>
           <label>

@@ -19,6 +19,8 @@
 - **回复润色**：支持简洁 Markdown 回复（标题/列表/代码块/表格），分块器会保护代码块和 GFM 表格不被切断；单条默认最大 4000 字；被动回复超限或过期自动降级为主消息；普通 Markdown 发送失败自动降级纯文本。
 - **文件发送**：Orca 可通过回复脚本 `--file <本地路径>`（或 `/send` 的 `files` 字段主动发送）把生成的文件/报表/脚本发回私聊或群聊；按扩展名自动选择图片/视频/语音/文件富媒体类型，单个文件最大 200MB，≤5MB 直传、更大文件自动分片上传；可选启用发送路径白名单（含符号链接安全校验）。
 - **入站附件与语音**：收到图片/文件/语音时自动下载附件到本地 `attachments/` 目录并把本地路径（语音优先使用 ASR 转写文本；无转写时标注语音文件路径）写入转发给 Orca 的消息内容，供 Orca 读取分析；附件大小上限（默认 50MB）与保留天数（默认 7 天）可在「高级设置」调整。
+- **内联按钮确认与审批提问**：Orca 可通过确认脚本 `ask.mjs` 在 QQ 中发送带内联按钮的确认卡片（默认「允许一次 / 拒绝」）或 1-6 个选项的单选提问，脚本会阻塞等待用户点击并返回 JSON 决策；点击事件经 `INTERACTION_CREATE` 网关事件由本机桥接校验 nonce、会话与点击者身份（仅发起人本人或管理员/主人可点）后结算；超时（默认 300 秒，可调 5-600 秒）、拒绝、取消或发送失败时按 fail-closed 处理，Orca prompt 要求仅在 `decision=allow` 或明确选项值时执行高风险操作。
+- **扫码绑定机器人**：面板「配置」页支持用手机 QQ 扫描二维码完成机器人绑定，自动获取并保存 AppID 与 AppSecret（密钥经 `q.qq.com` 返回的 AES-256-GCM 密文在本地解密，只存入 Orca secrets，不回传面板/日志）；二维码过期自动刷新，也保留手动填写/修改 AppID 的兼容方式；不会覆盖其它配置，扫码绑定后仍按提示创建自动化并填写 Webhook URL。
 - **引用消息识别**：解析 `message_scene.ext` 的 `ref_msg_idx`，引用机器人消息视为对机器人说话（可唤醒/触发指令），引用他人消息不续聊、不转发；引用消息原文以 `[引用消息: ...]` 透传给 Orca 作为上下文。
 - **主动发送**：连接器提供本地 `/send` 接口，可供定时提醒等脚本向白名单群/私聊主动发消息（可选）。
 
@@ -75,7 +77,7 @@
 
 1. Windows 10/11，已安装并登录 Orca。
 2. 本机已安装 **Node.js 22+** 并在 `PATH` 中（Orca 自动化回复 QQ 时需要执行 `reply.mjs`；连接器桥接也需要 Node 22+，找不到时插件会提示并通过环境变量 `ORCA_QQBOT_NODE` 指定）。
-3. 在 [QQ 开放平台](https://q.qq.com/) 创建机器人，拿到 **AppID** 和 **AppSecret**：
+3. 在 [QQ 开放平台](https://q.qq.com/) 创建机器人，拿到 **AppID** 和 **AppSecret**（也可以在面板「配置」页点 **获取绑定二维码**，用手机 QQ 扫码自动获取并保存）：
    - 事件接收方式选择 **WebSocket**。
    - 如需群内**关键词唤醒 / 全量群消息**，在测试群把「机器人可获取的群聊消息范围」设为「获取群内全部消息」；只 `@机器人` 的话默认即可。
    - 群聊与私聊需要在开放平台侧配置好沙箱/测试成员与测试群。
@@ -103,7 +105,7 @@ orca plugin install chengshx/xhai-orca-qqbot-plugin --approve ap1-...
 ## 快速开始（4 步）
 
 1. **准备机器人**：在 QQ 开放平台创建机器人，拿到 AppID / AppSecret；按需设置 WebSocket 与群消息范围。
-2. **填写机器人信息**：打开面板「配置」页，在「机器人信息」里选择「目标 Orca 机器人」（下拉框会自动读取 Orca 机器人列表，可点右侧「刷新列表」更新）、填写 AppID、AppSecret，点 **保存配置**。
+2. **填写机器人信息**：打开面板「配置」页，可在顶部「扫码绑定机器人」点 **获取绑定二维码** 用手机 QQ 扫码自动填写 AppID 并保存 AppSecret；也可以手动在「机器人信息」里选择「目标 Orca 机器人」（下拉框会自动读取 Orca 机器人列表，可点右侧「刷新列表」更新）、填写 AppID、AppSecret，点 **保存配置**。扫码绑定或升级插件后，建议再点一次 **创建 / 更新 QQ 消息自动化**，把最新 prompt（含确认脚本说明）同步到自动化。
 3. **创建自动化并复制 Webhook URL**：
    - 点 **创建 / 更新 QQ 消息自动化**，插件会在 Orca 中创建（或更新）名为「QQ 消息」的自动化。
    - 打开 Orca 的自动化列表，找到「QQ 消息」卡片，点 **Copy URL**。
@@ -131,6 +133,26 @@ orca plugin install chengshx/xhai-orca-qqbot-plugin --approve ap1-...
 - 上下文裁剪：转发给 Orca 的 `context` 只保留当前发言人的近期消息、机器人回复和少量其他群友背景，减少无关闲聊干扰；Orca prompt 中明确「何时不回复、何时不执行、何时先确认、查不到不编造」。
 - 词边界规则：英文/数字按 `[A-Za-z0-9_]` 边界（如 `AI` 不会命中 `said` / `email`）；中文左边界禁止汉字（`我的小助理朋友` 不命中），右边界允许直接跟动作/请求（`小嘻帮我查一下` 无需空格），但排除常见名词后缀（`小助理员`、`小助理的猫` 不命中）。
 - 私聊消息走 `c2c`，群聊走 `group`；不进白名单的会话不会触发 Orca，也不会回复。
+
+## 内联按钮确认与审批
+
+高风险操作（删除/修改数据、对外发送消息、不可逆操作）或需要用户做选择时，Orca 机器人会调用数据目录中的 `ask.mjs`，由连接器在 QQ 中发送带内联按钮的 Markdown 消息并等待点击：
+
+```sh
+# 允许 / 拒绝确认
+node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> \
+  --title "操作确认" --text "将删除 3 条记录，是否允许？"
+
+# 单选提问（1-6 个 --option，不传则使用默认的允许/拒绝按钮）
+node ask.mjs --msg-id <msg_id> --chat-type <c2c|group> --target <openid> \
+  --title "请选择" --text "请选择处理方式" --option "允许=allow" --option "拒绝=deny"
+```
+
+- 脚本输出 JSON：确认模式返回 `{"ok":true,"decision":"allow"|"deny",...}`；提问模式返回 `decision` / `value` / `label` / `index`；超时或取消返回 `decision: "timeout" | "cancelled"`。
+- 只有发起人本人或配置在 `adminOpenids` 中的主人/管理员可以点击按钮；其他人点击会被忽略并记录到日志/最近消息决策（不会结算请求）。群聊里点击按钮不需要 `@机器人`。
+- 点击事件来自 QQ 网关 `INTERACTION_CREATE`（需要订阅互动 intent），桥接会先回应平台 `PUT /interactions/{id}` 再校验按钮 nonce、会话、选项与点击者；同一会话同时只保留一个待确认请求，新请求会取消旧请求。
+- 确认消息会占用当前 `msg_id` 的一条被动回复额度，后续最终回复会自动使用下一个 `msg_seq`；被动回复不可用时自动改走主动消息。
+- **工程边界**：Orca 插件 API 无法拦截 Orca 内部工具审批；本功能通过 prompt 约束 Orca 在高风险操作前调用 `ask.mjs` 实现「用户按钮确认」。若 Orca 未调用脚本或脚本报错，提示词要求其不得执行高风险操作；超时/取消一律按未允许处理。升级插件后请到面板重新保存配置或点「创建 / 更新 QQ 消息自动化」同步最新 prompt。
 
 ## 个性化页签
 
@@ -193,7 +215,7 @@ orca plugin install chengshx/xhai-orca-qqbot-plugin --approve ap1-...
 ## 数据与日志
 
 - 配置与凭据：配置保存在插件自己的存储中；AppSecret、Webhook URL、本地回复令牌保存在 Orca 的插件加密凭据中（不写入仓库/日志）。
-- 运行目录：`%LOCALAPPDATA%\xhai-qqbot\`（含 `config.json`、`reply.mjs`、`state.json`、`logs\bridge.log`）。
+- 运行目录：`%LOCALAPPDATA%\xhai-qqbot\`（含 `config.json`、`reply.mjs`、`ask.mjs`、`state.json`、`logs\bridge.log`）。
 - 面板「日志」页签可直接查看连接状态、错误以及被白名单拦截的 `chat_key`；支持按 info / warn / error 着色和一键复制，下方「最近拦截的会话」可一键加入白名单。
 - 面板提示统一使用底部悬浮 Toast，显示时长 2 秒。
 
@@ -238,6 +260,9 @@ node --test test/*.test.mjs   # 单元测试 + 真实历史消息回放回归测
 - `src/panel.html / panel.css / panel.js`：右侧栏配置面板（纯 HTML/JS，无构建步骤）。
 - `assets/bridge.mjs`：QQ 官方机器人 WebSocket 桥接、队列/唤醒、固定指令/提示语、任务队列快照、最近拦截会话、本地回复与主动发送接口。
 - `assets/reply.mjs`：Orca 机器人调用、把回复发回 QQ 的脚本（运行时复制到数据目录）；支持 `--text` / `--text-file` 文本回复和 `--file` 文件发送（可重复传多个文件）。
+- `assets/ask.mjs`：Orca 机器人调用的内联按钮确认/单选提问脚本（运行时复制到数据目录），阻塞等待点击并输出 JSON 决策。
+- `assets/interaction.mjs`：内联键盘渲染、button_data 编解码、互动事件解析与点击者校验（纯函数，可单测）。
+- `assets/qr-bind.mjs`：QQ 扫码绑定协议（create_bind_task / connect URL / poll_bind_result / AES-256-GCM 解密）与二维码 SVG 生成；`assets/qrcode.mjs` 为内嵌的 MIT 许可 `qrcode-generator`。
 - `docs/screenshots/`：README 界面预览截图（演示数据）。
 
 ## 许可

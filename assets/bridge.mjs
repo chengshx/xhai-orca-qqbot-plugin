@@ -38,6 +38,15 @@ import {
   createInitialRuntimeConfig,
   runtimeCfgFromPrompt,
 } from "./runtime-config.mjs";
+import {
+  buildAskKeyboard,
+  defaultApprovalOptions,
+  formatAskText,
+  normalizeAskOptions,
+  parseInteractionEvent,
+  parseOpenidList,
+  validateAskClick,
+} from "./interaction.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_VERSION = (() => {
@@ -1614,16 +1623,24 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
   const mentionOpenid =
     chatType === "group" && opts.mentionOpenid && opts.includeMention !== false ? opts.mentionOpenid : "";
   const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  const keyboard = opts.keyboard && typeof opts.keyboard === "object" ? opts.keyboard : null;
   try {
-    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+    const body = {
       msg_type: 2,
       markdown: { content: markdownContent },
       msg_id: msgId,
       msg_seq: seq,
-    });
+    };
+    if (keyboard) body.keyboard = keyboard;
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), body);
     recordBotRef(chatType, target, data);
     return data;
   } catch (e) {
+    if (keyboard) {
+      // 带按钮的消息不能降级为纯文本，否则按钮会静默丢失（确认流程 fail-closed）
+      log("error", `带内联按钮的 Markdown 消息发送失败：${e.message}`);
+      throw e;
+    }
     log("warn", `Markdown 消息发送失败，改用纯文本：${e.message}`);
     const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
@@ -1639,14 +1656,21 @@ async function sendQQPassive(chatType, target, msgId, seq, content, opts = {}) {
 async function sendQQActive(chatType, target, content, opts = {}) {
   const mentionOpenid = chatType === "group" && opts.mentionOpenid ? opts.mentionOpenid : "";
   const markdownContent = mentionOpenid ? `<qqbot-at-user id="${mentionOpenid}" /> ${content}` : content;
+  const keyboard = opts.keyboard && typeof opts.keyboard === "object" ? opts.keyboard : null;
   try {
-    const data = await qqApi("POST", qqMessageApiPath(chatType, target), {
+    const body = {
       msg_type: 2,
       markdown: { content: markdownContent },
-    });
+    };
+    if (keyboard) body.keyboard = keyboard;
+    const data = await qqApi("POST", qqMessageApiPath(chatType, target), body);
     recordBotRef(chatType, target, data);
     return data;
   } catch (e) {
+    if (keyboard) {
+      log("error", `带内联按钮的 Markdown 主动消息发送失败：${e.message}`);
+      throw e;
+    }
     log("warn", `Markdown 主动消息发送失败，改用纯文本：${e.message}`);
     const prefix = chatType === "group" && mentionOpenid && opts.userName ? `@${opts.userName} ` : "";
     const data = await qqApi("POST", qqMessageApiPath(chatType, target), { msg_type: 0, content: prefix + content });
@@ -2820,6 +2844,10 @@ async function handleEvent(t, d) {
     await handleGroupFullMessage(d || {});
     return;
   }
+  if (t === "INTERACTION_CREATE") {
+    await handleInteractionEvent(d || {});
+    return;
+  }
   if (t === "GROUP_BOT_RECV_SCOPE_CHANGE") {
     log(
       "info",
@@ -3147,9 +3175,320 @@ async function handleActiveSend(body) {
   return { ok: true, sent: sentIds.length, message_ids: sentIds, files: sentFileNames };
 }
 
+// ---------- 内联按钮确认 / 审批提问 ----------
+const pendingAsks = new Map(); // nonce -> pending
+const pendingAskByChat = new Map(); // chatKey -> nonce（同会话同时只保留一个待确认请求）
+
+function buildAskTerminalResult(mode, decision, reason = "") {
+  const out = { ok: true, mode, decision, value: "", label: "", index: -1, clicked_by: "" };
+  if (mode === "approval") out.approved = false;
+  if (reason) out.reason = reason;
+  return out;
+}
+function buildAskClickResult(pending, check) {
+  const option = check.option;
+  const out = {
+    ok: true,
+    mode: pending.mode,
+    decision: option.value,
+    value: option.value,
+    label: option.label,
+    index: check.index,
+    clicked_by: check.clickerOpenid,
+  };
+  if (pending.mode === "approval") out.approved = option.value === "allow";
+  return out;
+}
+function finishAskPending(pending, result) {
+  if (!pending || pending.settled) return;
+  pending.settled = true;
+  if (pending.timer) clearTimeout(pending.timer);
+  pending.timer = null;
+  pendingAsks.delete(pending.nonce);
+  if (pendingAskByChat.get(pending.chatKey) === pending.nonce) pendingAskByChat.delete(pending.chatKey);
+  if (pending.abortHandler && pending.signal) {
+    try {
+      pending.signal.removeEventListener("abort", pending.abortHandler);
+    } catch {
+      /* ignore */
+    }
+  }
+  pending.abortHandler = null;
+  pending.resolve(result);
+}
+function cancelAllPendingAsks(reason = "shutdown") {
+  for (const pending of [...pendingAsks.values()]) {
+    finishAskPending(pending, buildAskTerminalResult(pending.mode, "cancelled", reason));
+  }
+}
+
+async function sendAskMessage(pending) {
+  const mentionOpts = {
+    mentionOpenid: pending.chatType === "group" ? pending.requesterOpenid : "",
+    userName: pending.userName || "",
+  };
+  const content = formatAskText({
+    mode: pending.mode,
+    title: pending.title,
+    detail: pending.detail,
+    question: pending.question,
+    options: pending.options,
+    timeoutMs: pending.timeoutMs,
+  });
+  const keyboard = buildAskKeyboard(pending.nonce, pending.options, pending.mode);
+  const pendingReply = state.pending[pending.msgId];
+  if (pendingReply && Date.now() <= (pendingReply.expires_at || 0)) {
+    const seq = Number(pendingReply.next_seq) || 1;
+    const configuredMax = Math.max(1, Number(cfg.maxRepliesPerMessage) || 5);
+    const maxReplies = pending.chatType === "c2c" ? Math.min(4, configuredMax) : configuredMax;
+    if (seq <= maxReplies) {
+      try {
+        const data = await sendQQPassive(pending.chatType, pending.target, pending.msgId, seq, content, {
+          ...mentionOpts,
+          keyboard,
+        });
+        pendingReply.next_seq = seq + 1;
+        saveState();
+        return data;
+      } catch (e) {
+        pendingReply.next_seq = seq + 1;
+        saveState();
+        log(
+          "warn",
+          `带按钮消息被动发送失败（msg_id=${pending.msgId} msg_seq=${seq}），改试主动消息：${e.message}`,
+        );
+      }
+    }
+  }
+  return await sendQQActive(pending.chatType, pending.target, content, { ...mentionOpts, keyboard });
+}
+
+async function handleAsk(body, mode, signal) {
+  const msgId = typeof body?.msg_id === "string" ? body.msg_id.trim() : "";
+  if (!msgId) throw httpError(400, "缺少 msg_id");
+  const now = Date.now();
+  let pendingReply = state.pending[msgId];
+  if (pendingReply && now > (pendingReply.expires_at || 0)) pendingReply = null;
+  let chatType = body?.chat_type;
+  let target = typeof body?.target === "string" ? body.target.trim() : "";
+  if (pendingReply) {
+    if (chatType && chatType !== pendingReply.chat_type) {
+      throw httpError(400, `chat_type 与收到的消息不一致（应为 ${pendingReply.chat_type}）`);
+    }
+    if (target && target !== pendingReply.target) {
+      throw httpError(400, `target 与收到的消息不一致（应为 ${pendingReply.target}）`);
+    }
+    chatType = pendingReply.chat_type;
+    target = pendingReply.target;
+  }
+  if (chatType !== "c2c" && chatType !== "group") {
+    throw httpError(400, "chat_type 必须是 c2c 或 group");
+  }
+  if (!target) throw httpError(400, "缺少 target（群聊为 group_openid，单聊为 user_openid）");
+  const chatKey = chatType === "c2c" ? `c2c:${target}` : `group:${target}`;
+  if (!isChatAllowed(chatKey)) {
+    throw httpError(403, "该会话不在白名单内，无法发送确认消息");
+  }
+  let requesterOpenid = String(pendingReply?.user_openid || body?.user_openid || "").trim();
+  if (chatType === "c2c" && !requesterOpenid) requesterOpenid = target;
+  if (!requesterOpenid) {
+    throw httpError(400, "缺少发起人 openid（请通过待回复的 msg_id 调用，或显式提供 user_openid）");
+  }
+  const userName = String(pendingReply?.user_name || body?.user_name || "").trim();
+  const timeoutRaw = Number(body?.timeout_ms);
+  const timeoutMs =
+    Number.isFinite(timeoutRaw) && timeoutRaw > 0
+      ? Math.min(600000, Math.max(5000, Math.trunc(timeoutRaw)))
+      : 300000;
+
+  let title = "";
+  let detail = "";
+  let question = "";
+  let options = [];
+  if (mode === "approval") {
+    detail = String(body?.detail ?? body?.text ?? "").trim();
+    if (!detail) throw httpError(400, "缺少确认内容 detail");
+    title = truncate(String(body?.title || "操作确认").trim() || "操作确认", 60);
+    options = defaultApprovalOptions();
+  } else {
+    question = String(body?.question ?? body?.text ?? "").trim();
+    if (!question) throw httpError(400, "缺少问题内容 question");
+    title = truncate(String(body?.title || "").trim(), 60);
+    detail = String(body?.detail || "").trim();
+    const normalized = normalizeAskOptions(body?.options);
+    if (!normalized.ok) throw httpError(400, normalized.error);
+    options = normalized.options;
+  }
+
+  // 同会话旧的待确认请求直接取消（旧卡片的 nonce 随之失效，点击会被忽略）
+  const prevNonce = pendingAskByChat.get(chatKey);
+  if (prevNonce) {
+    const prev = pendingAsks.get(prevNonce);
+    if (prev && !prev.settled) {
+      finishAskPending(prev, buildAskTerminalResult(prev.mode, "cancelled", "superseded"));
+      log("info", `新确认请求覆盖旧的待确认请求：chat_key=${chatKey} old_nonce=${prevNonce}`);
+    }
+  }
+
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const pending = {
+    nonce,
+    mode,
+    chatType,
+    target,
+    chatKey,
+    msgId,
+    requesterOpenid,
+    userName,
+    title,
+    detail,
+    question,
+    options,
+    timeoutMs,
+    createdAt: now,
+    expiresAt: now + timeoutMs,
+    timer: null,
+    resolve: null,
+    settled: false,
+    messageId: "",
+    signal: null,
+    abortHandler: null,
+  };
+  const resultPromise = new Promise((resolve) => {
+    pending.resolve = resolve;
+  });
+  pendingAsks.set(nonce, pending);
+  pendingAskByChat.set(chatKey, nonce);
+  if (signal) {
+    pending.signal = signal;
+    pending.abortHandler = () => {
+      if (pending.settled) return;
+      log("warn", `确认请求等待被调用方中止：nonce=${nonce} chat_key=${chatKey}`);
+      finishAskPending(pending, buildAskTerminalResult(mode, "cancelled", "client_aborted"));
+    };
+    if (signal.aborted) pending.abortHandler();
+    else signal.addEventListener("abort", pending.abortHandler, { once: true });
+  }
+  if (pending.settled) return await resultPromise;
+
+  pending.timer = setTimeout(() => {
+    if (pending.settled) return;
+    finishAskPending(pending, buildAskTerminalResult(pending.mode, "timeout"));
+    log("warn", `等待按钮${pending.mode === "approval" ? "确认" : "选择"}超时：nonce=${nonce} chat_key=${chatKey}`);
+    pushDecision({
+      msgId,
+      chatType,
+      chatKey,
+      userName,
+      userOpenid: requesterOpenid,
+      content: truncate(`[按钮超时] ${title || question}`, 140),
+      eventType: "INTERACTION_CREATE",
+      outcome: "approval_timeout",
+      reason: `${Math.round(timeoutMs / 1000)} 秒内未点击按钮`,
+    });
+  }, timeoutMs);
+
+  try {
+    const data = await sendAskMessage(pending);
+    pending.messageId = String(data?.id || "");
+    log(
+      "info",
+      `已发送内联按钮${mode === "approval" ? "确认" : "提问"}：nonce=${nonce} chat_key=${chatKey} msg_id=${msgId}`,
+    );
+  } catch (e) {
+    finishAskPending(pending, buildAskTerminalResult(mode, "cancelled", "send_failed"));
+    log("error", `发送内联按钮消息失败：nonce=${nonce} chat_key=${chatKey}：${e.message}`);
+    throw httpError(502, `发送内联按钮消息失败：${e.message}`);
+  }
+  return await resultPromise;
+}
+
+async function ackInteraction(interactionId) {
+  if (!interactionId) return;
+  try {
+    await qqApi("PUT", `/interactions/${encodeURIComponent(interactionId)}`, { code: 0 });
+  } catch (e) {
+    log("warn", `回应互动事件失败（id=${interactionId}）：${e.message}`);
+  }
+}
+
+async function handleInteractionEvent(d) {
+  const parsed = parseInteractionEvent(d);
+  if (parsed.kind === "menu") {
+    await ackInteraction(parsed.id);
+    log("info", `收到 QQ 快捷菜单互动（暂未配置菜单动作）：feature=${parsed.featureId || ""}`);
+    return;
+  }
+  if (parsed.kind !== "button") {
+    log("debug", `忽略无需回应的互动事件 type=${parsed.rawType}`);
+    return;
+  }
+  // 先回应平台，避免客户端一直 loading；业务处理放在回应之后
+  await ackInteraction(parsed.id);
+  if (!parsed.decoded) {
+    log(
+      "warn",
+      `收到无法识别的按钮互动：button_data=${truncate(parsed.buttonData, 120)} clicker=${parsed.clickerOpenid || "?"}`,
+    );
+    return;
+  }
+  const pending = pendingAsks.get(parsed.decoded.n) || null;
+  const check = validateAskClick(parsed, pending, { adminOpenids: parseOpenidList(cfg.adminOpenids) });
+  if (check.ok && !isChatAllowed(pending.chatKey)) {
+    check.ok = false;
+    check.reason = "会话已不在白名单";
+  }
+  if (!check.ok) {
+    log(
+      "warn",
+      `拒绝按钮点击：${check.reason}（id=${parsed.id || "?"} scene=${parsed.scene || "?"} clicker=${parsed.clickerOpenid || "missing"}）`,
+    );
+    if (pending) {
+      pushDecision({
+        msgId: pending.msgId,
+        chatType: pending.chatType,
+        chatKey: pending.chatKey,
+        userName: pending.userName,
+        userOpenid: pending.requesterOpenid,
+        content: truncate(`[按钮点击被拒] ${pending.title || pending.question}`, 140),
+        eventType: "INTERACTION_CREATE",
+        outcome: "approval_rejected",
+        reason: `${check.reason}（点击者 ${parsed.clickerOpenid || "未知"}）`,
+      });
+    }
+    return;
+  }
+  const result = buildAskClickResult(pending, check);
+  finishAskPending(pending, result);
+  log(
+    "info",
+    `收到按钮${pending.mode === "approval" ? "确认" : "选择"}：nonce=${pending.nonce} chat_key=${pending.chatKey} value=${result.value} clicker=${check.clickerOpenid}`,
+  );
+  pushDecision({
+    msgId: pending.msgId,
+    chatType: pending.chatType,
+    chatKey: pending.chatKey,
+    userName: pending.userName,
+    userOpenid: pending.requesterOpenid,
+    content: truncate(
+      `[按钮${pending.mode === "approval" ? "确认" : "选择"}] ${pending.title || pending.question} → ${result.label || result.value}`,
+      140,
+    ),
+    eventType: "INTERACTION_CREATE",
+    outcome:
+      pending.mode === "approval"
+        ? result.approved
+          ? "approval_allow"
+          : "approval_deny"
+        : "question_selected",
+    reason: `点击者 ${check.clickerOpenid}`,
+  });
+}
+
 // ---------- 本地 HTTP 回复接口 ----------
 const server = http.createServer(async (req, res) => {
   const send = (statusCode, obj) => {
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify(obj));
   };
@@ -3198,12 +3537,21 @@ const server = http.createServer(async (req, res) => {
         allowed_chats: Array.isArray(runtimeCfg.allowedChatKeys) ? runtimeCfg.allowedChatKeys.length : null,
       });
     }
-    if (req.method !== "POST" || (urlPath !== "/reply" && urlPath !== "/send")) {
+    const isAskRoute = urlPath === "/approval" || urlPath === "/ask";
+    if (req.method !== "POST" || (urlPath !== "/reply" && urlPath !== "/send" && !isAskRoute)) {
       return send(404, { ok: false, error: "not found" });
     }
     const auth = req.headers["authorization"] || "";
     if (auth !== `Bearer ${cfg.replyToken}`) return send(401, { ok: false, error: "unauthorized" });
     const body = await readJsonBody(req);
+    if (isAskRoute) {
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
+      const result = await handleAsk(body, urlPath === "/approval" ? "approval" : "question", ac.signal);
+      return send(200, result);
+    }
     const result = urlPath === "/reply" ? await handleReply(body) : await handleActiveSend(body);
     return send(200, result);
   } catch (e) {
@@ -3212,6 +3560,9 @@ const server = http.createServer(async (req, res) => {
     return send(code, { ok: false, error: e.message, sent: e.sent || 0 });
   }
 });
+// 确认请求会阻塞等待用户点击（最长 10 分钟），放宽 Node 默认 5 分钟的请求超时
+server.requestTimeout = 660000;
+server.headersTimeout = 65000;
 
 // ---------- QQ WebSocket 网关 ----------
 let ws = null;
@@ -3297,10 +3648,10 @@ async function sendIdentify() {
     ws.send(
       JSON.stringify({
         op: 2,
-        d: { token: `QQBot ${token}`, intents: 1 << 25, shard: [0, 1] },
+        d: { token: `QQBot ${token}`, intents: (1 << 25) | (1 << 26), shard: [0, 1] },
       }),
     );
-    log("info", "已发送 Identify（订阅群聊与 C2C 消息）");
+    log("info", "已发送 Identify（订阅群聊、C2C 消息与按钮互动）");
   } catch (e) {
     log("error", `Identify 失败：${e.message}`);
     try {
@@ -3467,6 +3818,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   log("info", "收到退出信号，正在停止桥接");
+  cancelAllPendingAsks("shutdown");
   clearHeartbeat();
   if (reconnectTimer) clearTimeout(reconnectTimer);
   try {

@@ -77,6 +77,8 @@ const RECENT_STATUS_META = {
   unavailable: { label: "不可用", badge: "danger" },
 };
 
+let bindPollTimer = null;
+let currentBinding = null;
 let busy = false;
 let toastTimer = null;
 let currentStatus = null;
@@ -210,6 +212,135 @@ function syncBotOptions(selected) {
     sel.appendChild(opt);
   }
   if (wanted) sel.value = wanted;
+}
+
+function bindIsActive(phase) {
+  return phase === "starting" || phase === "waiting" || phase === "saving";
+}
+
+function renderBindState(binding) {
+  const box = $("qrBindBox");
+  const img = $("qrBindImg");
+  const status = $("qrBindStatus");
+  const hint = $("qrBindHint");
+  const startBtn = $("startQrBindBtn");
+  const refreshBtn = $("refreshQrBtn");
+  const cancelBtn = $("cancelQrBtn");
+  if (!box || !status) return;
+  const phase = binding?.phase || "idle";
+  const active = bindIsActive(phase);
+  box.classList.toggle("hidden", !(active || phase === "completed" || phase === "failed"));
+  if (startBtn) {
+    startBtn.classList.toggle("hidden", active);
+    startBtn.disabled = active;
+    startBtn.textContent = phase === "completed" || phase === "failed" ? "重新获取二维码" : "获取绑定二维码";
+  }
+  if (img) {
+    if (phase === "waiting" && binding && binding.qrSvg) {
+      if (img.dataset.src !== binding.qrSvg) {
+        img.dataset.src = binding.qrSvg;
+        img.src = binding.qrSvg;
+      }
+      img.classList.remove("hidden");
+    } else {
+      img.classList.add("hidden");
+      img.removeAttribute("src");
+      img.dataset.src = "";
+    }
+  }
+  if (refreshBtn) refreshBtn.disabled = phase === "starting" || phase === "saving";
+  if (cancelBtn) cancelBtn.disabled = phase === "starting" || phase === "saving";
+  if (phase === "idle") {
+    status.textContent = "尚未获取二维码";
+    hint.textContent = "";
+    return;
+  }
+  if (phase === "starting") {
+    status.textContent = "正在获取绑定二维码…";
+    hint.textContent = "";
+    return;
+  }
+  if (phase === "waiting") {
+    status.textContent = "请使用手机 QQ 扫码绑定";
+    hint.textContent = binding && binding.issuedAt
+      ? `二维码生成于 ${fmtClock(binding.issuedAt)}，等待扫码确认…`
+      : "等待扫码确认…";
+    return;
+  }
+  if (phase === "saving") {
+    status.textContent = "扫码成功，正在保存凭据…";
+    hint.textContent = "";
+    return;
+  }
+  if (phase === "completed") {
+    status.textContent = "✅ 绑定成功";
+    hint.textContent = `AppID：${(binding && binding.appId) || "—"} · AppSecret 已安全保存${
+      binding && binding.warning ? `；${binding.warning}` : ""
+    }`;
+    return;
+  }
+  if (phase === "failed") {
+    status.textContent = "绑定失败";
+    hint.textContent = (binding && binding.reason) || "请刷新二维码重试";
+    return;
+  }
+  status.textContent = "";
+  hint.textContent = "";
+}
+
+function scheduleBindPoll(binding = currentBinding) {
+  if (bindPollTimer) {
+    clearTimeout(bindPollTimer);
+    bindPollTimer = null;
+  }
+  if (!binding || !bindIsActive(binding.phase)) return;
+  bindPollTimer = setTimeout(async () => {
+    bindPollTimer = null;
+    if (document.hidden) {
+      scheduleBindPoll(currentBinding);
+      return;
+    }
+    const res = await req("xhai.bind.status", {});
+    if (!res.ok) {
+      scheduleBindPoll(currentBinding);
+      return;
+    }
+    const prev = currentBinding;
+    currentBinding = res.binding || null;
+    renderBindState(currentBinding);
+    if (currentBinding?.phase === "completed" && prev?.phase !== "completed") {
+      showToast("扫码绑定成功", "ok");
+      if (currentBinding.appId) $("appId").value = currentBinding.appId;
+      await refreshStatus({ quiet: true });
+      await refreshLogs();
+    }
+    scheduleBindPoll(currentBinding);
+  }, 2000);
+}
+
+async function syncBindState() {
+  const res = await req("xhai.bind.status", {});
+  if (!res.ok) return;
+  currentBinding = res.binding || null;
+  renderBindState(currentBinding);
+  scheduleBindPoll(currentBinding);
+}
+
+async function runBindAction(name, toastText = "") {
+  const res = await req(name, {});
+  if (!res.ok) {
+    showToast(res.error || "扫码绑定操作失败", "error");
+    return res;
+  }
+  currentBinding = res.binding || null;
+  renderBindState(currentBinding);
+  scheduleBindPoll(currentBinding);
+  if (currentBinding?.phase === "failed" && currentBinding.reason) {
+    showToast(currentBinding.reason, "error");
+  } else if (toastText) {
+    showToast(toastText, "info");
+  }
+  return res;
 }
 
 function fillForm(cfg) {
@@ -1191,6 +1322,15 @@ async function init() {
   wire("saveBasicsBtn", () => saveConfig());
   wire("saveWhitelistBtn", () => saveConfig());
   wire("saveAdvancedBtn", () => saveConfig());
+  wire("startQrBindBtn", async () => {
+    await runBindAction("xhai.bind.start");
+  });
+  wire("refreshQrBtn", async () => {
+    await runBindAction("xhai.bind.refresh");
+  });
+  wire("cancelQrBtn", async () => {
+    await runBindAction("xhai.bind.cancel", "已取消扫码绑定");
+  });
   wire("resetAdvancedBtn", async () => {
     resetAdvancedForm();
     const res = await saveConfig({ silent: true });
@@ -1327,6 +1467,7 @@ async function init() {
 
   const res = await refreshStatus();
   if (res && res.config) fillForm(res.config);
+  void syncBindState();
   void loadBots({ quiet: true });
   await refreshLogs();
   setActiveTab(activeTab, { persist: false });

@@ -2094,3 +2094,43 @@ label.check input[type="checkbox"]:focus-visible {
 .status-emblem.has-avatar {
   background: var(--orca-muted);
 }
+
+/* 扫码绑定机器人 */
+.qr-bind {
+  align-items: center;
+  background: var(--orca-muted);
+  border: 1px solid var(--orca-border);
+  border-radius: 12px;
+  display: flex;
+  gap: 16px;
+  margin-top: 12px;
+  padding: 14px;
+}
+.qr-bind.hidden {
+  display: none !important;
+}
+.qr-bind .qr-img {
+  background: #fff;
+  border-radius: 10px;
+  flex: 0 0 auto;
+  height: 168px;
+  width: 168px;
+}
+.qr-bind .qr-img.hidden {
+  display: none !important;
+}
+.qr-bind-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.qr-bind-info .qr-status {
+  font-weight: 600;
+}
+@media (max-width: 520px) {
+  .qr-bind {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
