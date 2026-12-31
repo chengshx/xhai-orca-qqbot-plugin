@@ -60,21 +60,21 @@
 > 以下截图使用演示数据（机器人名、AppID、openid 等均为示例，非真实配置）。
 
 ### 概览
-![概览页：连接状态主卡片、机器人头像与快速开始](docs/screenshots/overview.png)
+![概览页：连接状态主卡片、健康自检与快速开始](docs/screenshots/overview.png)
 
 ### 配置
-![配置页：机器人信息、白名单与唤醒](docs/screenshots/config.png)
+![配置页：扫码绑定、机器人信息、白名单与唤醒、配对码与白名单成员、高级设置](docs/screenshots/config.png)
 
 ### 个性化
-![个性化页：可折叠固定指令与 17 类随机提示语](docs/screenshots/personalize.png)
+![个性化页：可折叠固定指令（含单条权限）与 31 类随机提示语](docs/screenshots/personalize.png)
 
 ### 任务队列
-![任务队列页：执行中、等待中、待处理与最近完成](docs/screenshots/queue.png)
+![任务队列页：执行中、等待中、待处理、取消任务操作与最近完成（可重试/清空）](docs/screenshots/queue.png)
 
 ### 日志与最近拦截的会话
-![日志页：日志着色、复制与最近拦截的会话列表](docs/screenshots/logs.png)
+![日志页：日志着色（含最终 msg_type 记录）、复制、最近拦截会话与最近消息决策](docs/screenshots/logs.png)
 
-日志按 info / warn / error 着色并可一键复制；未在白名单里的私聊/群消息汇总在下方「最近拦截的会话」卡片，点「加入白名单」即可一键放行，或点「去配置页」手动管理。下方「最近消息决策」卡片展示最近 100 条消息的唤醒/分流结果，用于排查误唤醒、漏回或重复任务。
+日志按 info / warn / error 着色并可一键复制，文本回复日志会记录最终 `msg_type`（`2`=Markdown，`0`=降级纯文本）；未在白名单里的私聊/群消息汇总在下方「最近拦截的会话」卡片，点「加入白名单」即可一键放行，或点「去配置页」手动管理。下方「最近消息决策」卡片展示最近 100 条消息的唤醒/分流结果，用于排查误唤醒、漏回或重复任务。
 
 ## 前置条件
 
